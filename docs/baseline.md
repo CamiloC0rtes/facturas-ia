@@ -79,7 +79,7 @@ RSS máximo del proceso: 470396 KiB (~459 MiB). RSS de hijos reportado por separ
 - [x] Resultados y limitaciones documentados.
 - [x] Medir latencias de llegada externas y /health durante carga, con cliente separado de Uvicorn.
 - [x] Validar métricas básicas de recursos durante concurrencia simulada.
-- [ ] Revisar inventario exhaustivo; el alcance no cubre aún carga OCR concurrente real.
+- [x] Revisar los módulos y puntos de entrada conocidos del sistema; inventario ampliado abajo.
 
 Estado histórico: PR-01 avanzado; ver actualización de evidencia HTTP abajo. No se modificaron reglas fiscales ni código productivo.
 
@@ -98,4 +98,22 @@ Commit evaluado: `02cb6ce510905900b20d27073c99233fbe6195f8`.
 
 Todos los POST devolvieron 200 con resultados simulados; health tuvo 133 ReadTimeout de 135 intentos a concurrencia 100 (98.52%). La latencia ahora incluye la espera desde la oferta común y confirma el defecto de scheduling. CPU casi nula por sleep artificial, no extrapolable al OCR; RSS del servidor solamente, no árbol de procesos. Health es una sonda secuencial con timeout de 2 s; su tasa describe este protocolo, no un SLO de producción. No hubo inferencias pagadas. Una sola ráfaga por configuración, sin evaluación de tráfico sostenido.
 
-Las mediciones HTTP pendientes quedan realizadas. El inventario exhaustivo sigue pendiente de revisión; el dimensionamiento de OCR concurrente real debe medirse antes de seleccionar el tamaño definitivo del pool en PR-02. No se ha aprobado ni integrado main en esta actualización.
+Las mediciones HTTP pendientes quedan realizadas. El inventario de los módulos conocidos queda revisado en la sección siguiente; el dimensionamiento de OCR concurrente real debe medirse antes de seleccionar el tamaño definitivo del pool en PR-02. No se ha aprobado ni integrado main en esta actualización.
+
+
+## Cierre de revisión estática — alcance PR-01
+
+Se revisaron API, pipeline, texto/OCR, extractores, paquete ZIP, DIAN XML, modelos, validación, evaluación, CLI, resaltado, Streamlit, scripts de generación/degradación, Dockerfile y documentación. No se dispone de listado recursivo del árbol vía el conector: el alcance es el inventario conocido, no una certificación de todos los archivos.
+
+| Componente | Contrato a preservar / riesgo |
+|---|---|
+| pipeline.py | XML preferente; PDF adjunto puede activar OCR para contrastar CUFE; visión puede activar OCR alternativo; las validaciones y el cobro determinístico deben conservarse. |
+| texto.py | PyMuPDF, OpenCV y Tesseract; gestionar documentos y recursos explícitamente; medir concurrencia de procesos y threads nativos antes de fijar pool. |
+| extractores.py | OpenAI y Claude texto/visión, clientes inyectables; mantener interfaces síncronas para CLI/eval/UI y añadir async sin alterar prompts ni esquema. |
+| models.py / validacion.py | Decimal, evidencia, roles, fechas, rótulos, consenso y decisiones; no relajar reglas. |
+| dian_xml.py / paquete.py | XML no implica verificación criptográfica; respuesta DIAN debe vincularse al documento; presupuesto agregado de ZIP y excepciones específicas son trabajo posterior. |
+| eval.py | Evaluación con XML como etiqueta, caché de extracciones, métricas de falsos aprobados y revisión; preservar reutilización de caché sin llamadas pagadas. |
+| cli.py / app.py / resaltado.py | Consumidores síncronos, revisión humana y renderizado/OCR de evidencia; no asumir que usan el mismo ciclo de vida de FastAPI. |
+| scripts / Dockerfile | Fixtures sintéticos y degradación de imágenes; contenedor Python 3.12 con Tesseract spa. |
+
+PR-01 es una caracterización offline, no una certificación de producción. Sus pruebas de caracterización documentan defectos y deberán invertirse cuando se corrijan. Las métricas de OCR concurrente real, datos privados, seguridad fiscal y cuotas LLM permanecen pendientes en fases posteriores. Recomendación: pasar PR-01 a revisión y mantener cambios productivos en una rama separada. No se requiere cambiar reglas de negocio para cerrar esta auditoría.
