@@ -1,4 +1,4 @@
-"""Characterization tests for the current architecture, not desired production behavior."""
+"""Regression and characterization tests for the transitional architecture."""
 import asyncio
 import threading
 from time import sleep
@@ -26,8 +26,8 @@ def test_deduplication_state_is_process_local():
     assert "synthetic" not in second._vistos
 
 
-def test_sync_pipeline_runs_on_event_loop(monkeypatch):
-    """Current defect: the sync pipeline runs in the same thread as the loop."""
+def test_sync_pipeline_does_not_run_on_event_loop(monkeypatch):
+    """The blocking pipeline must run off the event loop."""
     loop_thread = threading.get_ident()
     observed = []
     def process(*args, **kwargs):
@@ -41,4 +41,51 @@ def test_sync_pipeline_runs_on_event_loop(monkeypatch):
             response = await client.post("/facturas", files={"archivo": ("test.pdf", b"test")})
             assert response.status_code == 200
     asyncio.run(run())
-    assert observed == [loop_thread]
+    assert len(observed) == 1 and observed[0] != loop_thread
+
+
+def test_health_responsive_and_pipeline_serialized(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def process(*args, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        entered.set()
+        try:
+            if not release.wait(5):
+                raise RuntimeError("test gate timed out")
+            return Pipeline()._rechazo("test.pdf", "test", "synthetic", "test")
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(api.pipeline, "procesar", process)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app),
+                                     base_url="http://test") as client:
+            tasks = [asyncio.create_task(client.post("/facturas", files={
+                "archivo": (f"{i}.pdf", b"test")
+            })) for i in range(3)]
+            try:
+                for _ in range(100):
+                    if entered.is_set():
+                        break
+                    await asyncio.sleep(.01)
+                assert entered.is_set()
+                response = await asyncio.wait_for(client.get("/health"), timeout=1)
+                assert response.status_code == 200
+                assert not any(task.done() for task in tasks)
+            finally:
+                release.set()
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+            assert all(isinstance(r, httpx.Response) and r.status_code == 200 for r in results)
+
+    asyncio.run(run())
+    assert peak == 1
