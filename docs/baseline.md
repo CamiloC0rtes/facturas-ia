@@ -77,7 +77,25 @@ RSS máximo del proceso: 470396 KiB (~459 MiB). RSS de hijos reportado por separ
 - [x] CI y suite de pruebas existentes exitosos en el commit evaluado.
 - [x] Benchmarks simulados y OCR real ejecutados, con fixtures XML/ZIP y recursos básicos.
 - [x] Resultados y limitaciones documentados.
-- [ ] Medir latencias de llegada externas y /health durante carga, con cliente separado de Uvicorn.
-- [ ] Revisar inventario exhaustivo y validar métricas de recursos durante concurrencia, no solo OCR aislado.
+- [x] Medir latencias de llegada externas y /health durante carga, con cliente separado de Uvicorn.
+- [x] Validar métricas básicas de recursos durante concurrencia simulada.
+- [ ] Revisar inventario exhaustivo; el alcance no cubre aún carga OCR concurrente real.
 
-Estado: PR-01 avanzado; no aprobar merge ni iniciar PR-02 hasta completar las mediciones pendientes. No se modificaron reglas fiscales ni código productivo.
+Estado histórico: PR-01 avanzado; ver actualización de evidencia HTTP abajo. No se modificaron reglas fiscales ni código productivo.
+
+
+## Baseline HTTP independiente — 2026-12-05
+
+Commit evaluado: `02cb6ce510905900b20d27073c99233fbe6195f8`.
+[CI #42](https://github.com/CamiloC0rtes/facturas-ia/actions/runs/47548193828) y [Offline baseline #6](https://github.com/CamiloC0rtes/facturas-ia/actions/runs/47548193847) exitosos; 68 tests passed en 47.36 s. [Artefactos JSON](https://github.com/CamiloC0rtes/facturas-ia/actions/runs/47548193847/artifacts/15945775803).
+
+| Ráfaga | Lote (s) | p50 (s) | p95 (s) | p99 (s) | req/s | Health 200/intentos | RSS pico KiB | CPU servidor (s) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3.007 | 3.007 | 3.007 | 3.007 | 0.3326 | 1/2 | 252120 | 0.00 |
+| 10 | 30.016 | 16.513 | 28.666 | 29.746 | 0.3332 | 1/14 | 252356 | 0.00 |
+| 50 | 150.078 | 76.559 | 142.727 | 148.608 | 0.3332 | 2/68 | 253592 | 0.06 |
+| 100 | 300.126 | 151.590 | 285.273 | 297.156 | 0.3332 | 2/135 | 255464 | 0.10 |
+
+Todos los POST devolvieron 200 con resultados simulados; health tuvo 133 ReadTimeout de 135 intentos a concurrencia 100 (98.52%). La latencia ahora incluye la espera desde la oferta común y confirma el defecto de scheduling. CPU casi nula por sleep artificial, no extrapolable al OCR; RSS del servidor solamente, no árbol de procesos. Health es una sonda secuencial con timeout de 2 s; su tasa describe este protocolo, no un SLO de producción. No hubo inferencias pagadas. Una sola ráfaga por configuración, sin evaluación de tráfico sostenido.
+
+Las mediciones HTTP pendientes quedan realizadas. El inventario exhaustivo sigue pendiente de revisión; el dimensionamiento de OCR concurrente real debe medirse antes de seleccionar el tamaño definitivo del pool en PR-02. No se ha aprobado ni integrado main en esta actualización.
