@@ -7,6 +7,7 @@ import os
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import RedirectResponse
 
+from .api_durable import durable_resources, router as durable_router
 from .extractores import ExtractorReglas
 from .extractores_async import extractor_llm_async
 from .models import Resultado
@@ -32,7 +33,8 @@ async def lifespan(app: FastAPI):
             app.state.pipeline = AsyncPipeline(pipe, pool, llm_concurrency=llm_limit)
             app.state.max_inflight = max_inflight
             app.state.inflight = 0
-            yield
+            async with durable_resources(app):
+                yield
         finally:
             await pool.aclose()
     finally:
@@ -41,6 +43,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="facturas-ia", version="0.6.0", lifespan=lifespan)
+app.include_router(durable_router)
 
 
 @app.get("/", include_in_schema=False)
