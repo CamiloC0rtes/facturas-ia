@@ -121,9 +121,12 @@ def test_real_delivery_and_recovery():
                     await exchange.publish(aio_pika.Message(b"invalid"), routing_key="job.ready", mandatory=True)
                     await worker.handle(await queue.get(timeout=10))
                     dead = await channel.get_queue(DEAD_QUEUE)
-                    dead_message = await dead.get(timeout=10)
-                    assert dead_message.body == b"invalid"
-                    await dead_message.ack()
+                    # basic_get returns immediately when empty; dead-letter routing is asynchronous.
+                    # Wait for actual delivery with a bounded consumer deadline.
+                    async with dead.iterator() as iterator:
+                        dead_message = await asyncio.wait_for(anext(iterator), timeout=10)
+                        assert dead_message.body == b"invalid"
+                        await dead_message.ack()
                 finally:
                     await ocr.aclose()
 
