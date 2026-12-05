@@ -1,0 +1,37 @@
+name: Offline baseline
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'benchmarks/**'
+      - '.github/workflows/benchmark.yml'
+      - 'pyproject.toml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OPENAI_API_KEY: ''
+      ANTHROPIC_API_KEY: ''
+      FACTURAS_LLM: ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-spa
+      - run: pip install -e ".[dev]"
+      - run: pytest -q
+      - name: Simulated concurrency baseline
+        run: |
+          set -o pipefail
+          python benchmarks/baseline.py --delay 3 --concurrency 1 10 50 100 | tee baseline.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-baseline
+          path: baseline.json
