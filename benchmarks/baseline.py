@@ -1,4 +1,4 @@
-"""Offline benchmark of API scheduling with a simulated blocking pipeline.
+"""Offline benchmark of API scheduling with a simulated asynchronous provider.
 
 Run: python benchmarks/baseline.py --delay 3 --concurrency 1 10 50 100
 No real OCR, model calls, or invoices; not an end-to-end production benchmark.
@@ -12,7 +12,7 @@ from collections import Counter
 
 import httpx
 from facturas import api
-from facturas.pipeline import Pipeline
+from simulated_provider import install_simulation
 
 
 def percentile(values, p):
@@ -24,11 +24,13 @@ def percentile(values, p):
 
 
 async def measure(n, delay):
-    original = api.pipeline.procesar
-    def simulated(*args, **kwargs):
-        time.sleep(delay)
-        return Pipeline()._rechazo("synthetic.pdf", "synthetic", "benchmark", "simulated")
-    api.pipeline.procesar = simulated
+    async with api.app.router.lifespan_context(api.app):
+        install_simulation(api.app, delay)
+        api.app.state.max_inflight = max(n, api.app.state.max_inflight)
+        return await measure_active(n)
+
+
+async def measure_active(n):
     samples, codes, lag = [], Counter(), []
     stop = asyncio.Event()
     async def heartbeat():
@@ -40,9 +42,8 @@ async def measure(n, delay):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app),
                                      base_url="http://test") as client:
             async def request(i):
-                start = time.perf_counter()
                 try:
-                    response = await client.post("/facturas", files={"archivo": (f"{i}.pdf", b"synthetic")})
+                    response = await client.post("/facturas", files={"archivo": (f"{i}.pdf", f"synthetic-{i}".encode("ascii"))})
                     codes[str(response.status_code)] += 1
                 except Exception as exc:
                     codes[type(exc).__name__] += 1
@@ -60,7 +61,7 @@ async def measure(n, delay):
                 "p99_seconds": percentile(samples, .99), "max_loop_lag_seconds": max(lag, default=0),
                 "status_counts": dict(codes)}
     finally:
-        api.pipeline.procesar = original
+        stop.set()
 
 
 async def main(args):
