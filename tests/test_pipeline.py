@@ -143,11 +143,12 @@ def test_api(pdfs, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     from facturas import api
 
-    cliente = TestClient(api.app)
-    assert cliente.get("/health").json()["ok"]
-    r = cliente.post("/facturas", files={"archivo": ("f.pdf", pdfs["inconsistente"], "application/pdf")})
-    assert r.status_code == 200
-    assert r.json()["decision"] == "revision"
+    monkeypatch.delenv("FACTURAS_LLM", raising=False)
+    with TestClient(api.app) as cliente:
+        assert cliente.get("/health").json()["ok"]
+        r = cliente.post("/facturas", files={"archivo": ("f.pdf", pdfs["inconsistente"], "application/pdf")})
+        assert r.status_code == 200
+        assert r.json()["decision"] == "revision"
 
 
 def test_pdf_protegido_se_rechaza_sin_caerse(pdfs):
@@ -158,3 +159,18 @@ def test_pdf_protegido_se_rechaza_sin_caerse(pdfs):
     r = Pipeline(hoy=HOY).procesar(protegido)
     assert r.decision == Decision.RECHAZADO
     assert r.hallazgos[0].regla == "pdf_protegido"
+
+
+def test_api_acepta_zip(monkeypatch):
+    from fastapi.testclient import TestClient
+    from test_v04_xml import PDF_OK, attached_con_respuesta, zip_de
+
+    from facturas import api
+
+    for key in ("FACTURAS_LLM", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    with TestClient(api.app) as client:
+        r = client.post("/facturas", files={"archivo": (
+            "f.zip", zip_de(f_pdf=PDF_OK, f_xml=attached_con_respuesta()), "application/zip")})
+    assert r.status_code == 200
+    assert r.json()["fuente"] == "xml_dian" and r.json()["decision"] == "automatico"
