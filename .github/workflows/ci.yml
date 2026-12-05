@@ -48,3 +48,46 @@ jobs:
           python-version: "3.12"
       - run: pip install -e ".[dev,postgres]"
       - run: pytest -q tests/test_postgres.py tests/test_api_durable.py
+
+  delivery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: facturas
+          POSTGRES_PASSWORD: integration-only
+          POSTGRES_DB: facturas_delivery
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U facturas -d facturas_delivery"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      rabbitmq:
+        image: rabbitmq:4.1-management
+        env:
+          RABBITMQ_DEFAULT_USER: facturas
+          RABBITMQ_DEFAULT_PASS: integration-only
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q check_port_connectivity"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
+    env:
+      FACTURAS_TEST_DELIVERY_DATABASE_URL: postgresql://facturas:integration-only@localhost:5432/facturas_delivery
+      FACTURAS_TEST_AMQP_URL: amqp://facturas:integration-only@localhost:5672/
+      OPENAI_API_KEY: ''
+      ANTHROPIC_API_KEY: ''
+      FACTURAS_WORKER_LLM: ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,worker]"
+      - run: pytest -q tests/test_delivery_integration.py tests/test_worker.py
