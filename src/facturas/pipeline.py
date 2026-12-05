@@ -105,10 +105,11 @@ class Pipeline:
                                               "ya tiene cobro"))
         errores = [x for x in hallazgos if x.severidad == Severidad.ERROR]
         decision = Decision.REVISION if errores else Decision.AUTOMATICO
+        cobro = generar_cobro(factura) if decision == Decision.AUTOMATICO else None
+        resultado = Resultado(**base, factura=factura, hallazgos=hallazgos, decision=decision, cobro=cobro)
         if decision == Decision.AUTOMATICO and all(clave):
             self._facturas.add(clave)
-        cobro = generar_cobro(factura) if decision == Decision.AUTOMATICO else None
-        return Resultado(**base, factura=factura, hallazgos=hallazgos, decision=decision, cobro=cobro)
+        return resultado
 
     # -------------------------------------------------------------- camino XML
     def _por_xml(self, xml: bytes, pdf: bytes | None, nombre: str, sha: str,
@@ -152,6 +153,9 @@ class Pipeline:
             doc = extraer_texto(pdf)
         except PDFProtegido as e:
             return self._rechazo(nombre, sha, "pdf_protegido", f"{e}: enviar el ZIP con el XML o el PDF sin clave")
+        return self._preparar_desde_texto(pdf, nombre, sha, doc)
+
+    def _preparar_desde_texto(self, pdf: bytes, nombre: str, sha: str, doc: TextoDocumento) -> PDFPreparado | Resultado:
         usar_vision = self.vision is not None and (doc.metodo == "ocr" or self.vision_siempre)
         extractor = self.vision if usar_vision else self.extractor
         base = dict(archivo=nombre, sha256=sha, metodo_texto=doc.metodo, calidad=doc.calidad,
@@ -183,6 +187,11 @@ class Pipeline:
             # (aceptar "un dígito de diferencia" dejaría pasar 1.180.000 por 1.190.000).
             hallazgos = verificar_grounding(factura, doc.texto + "\n" + ocr_alternativo(pdf))
             base["texto"] = doc.texto
+        return self._validar_restante(preparado, factura, hallazgos)
+
+    def _validar_restante(self, preparado: PDFPreparado, factura: FacturaExtraida,
+                          hallazgos: list[Hallazgo]) -> list[Hallazgo]:
+        doc = preparado.doc
         hallazgos += verificar_reglas(factura, hoy=self.hoy)
         hallazgos += verificar_roles(factura, doc.texto)
         hallazgos += verificar_fechas(factura, doc.texto)
