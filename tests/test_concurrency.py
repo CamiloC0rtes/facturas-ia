@@ -9,15 +9,24 @@ from facturas import api
 from facturas.pipeline import Pipeline
 
 
-def test_failed_processing_is_marked_seen(monkeypatch):
+def test_failed_processing_can_be_retried(monkeypatch):
     pipeline = Pipeline()
-    def fail(*args):
-        raise RuntimeError("simulated transient error")
-    monkeypatch.setattr(pipeline, "_por_pdf", fail)
+    attempts = 0
+    def fail_once(*args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("simulated transient error")
+        return pipeline._rechazo("test.pdf", "test", "synthetic", "test")
+    monkeypatch.setattr(pipeline, "_por_pdf", fail_once)
     with pytest.raises(RuntimeError):
         pipeline.procesar(b"synthetic")
     result = pipeline.procesar(b"synthetic")
-    assert any(h.regla == "duplicado" for h in result.hallazgos)
+    assert attempts == 2
+    assert not any(h.regla == "duplicado" for h in result.hallazgos)
+    duplicate = pipeline.procesar(b"synthetic")
+    assert any(h.regla == "duplicado" for h in duplicate.hallazgos)
+    assert attempts == 2
 
 
 def test_deduplication_state_is_process_local():
