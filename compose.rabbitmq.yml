@@ -1,0 +1,19 @@
+# Local development only. Combine with compose.postgres.yml.
+services:
+  rabbitmq:
+    image: rabbitmq:4.1-management
+    environment:
+      RABBITMQ_DEFAULT_USER: facturas
+      RABBITMQ_DEFAULT_PASS: ${FACTURAS_RABBITMQ_PASSWORD:?Set a local development password}
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - facturas_rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+volumes:
+  facturas_rabbitmq:

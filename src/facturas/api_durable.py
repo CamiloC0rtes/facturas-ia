@@ -116,3 +116,19 @@ async def status(request: Request, job_id: UUID, tenant: UUID = Depends(tenant_c
     if result is None:
         raise HTTPException(404, "Job not found")
     return result
+
+
+@router.get("/facturas/{job_id}/resultado")
+async def result(request: Request, job_id: UUID, tenant: UUID = Depends(tenant_context)):
+    from psycopg import Error
+    from psycopg_pool import PoolTimeout
+    from .jobs import TERMINAL
+    try:
+        item = await request.app.state.admission.result(tenant, job_id)
+    except (Error, PoolTimeout):
+        raise HTTPException(503, "Result unavailable") from None
+    if item is None:
+        raise HTTPException(404, "Job not found")
+    if item["status"] not in TERMINAL:
+        raise HTTPException(409, "Job not finished")
+    return item
