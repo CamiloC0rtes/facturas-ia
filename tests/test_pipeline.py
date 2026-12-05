@@ -143,11 +143,12 @@ def test_api(pdfs, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     from facturas import api
 
-    cliente = TestClient(api.app)
-    assert cliente.get("/health").json()["ok"]
-    r = cliente.post("/facturas", files={"archivo": ("f.pdf", pdfs["inconsistente"], "application/pdf")})
-    assert r.status_code == 200
-    assert r.json()["decision"] == "revision"
+    monkeypatch.delenv("FACTURAS_LLM", raising=False)
+    with TestClient(api.app) as cliente:
+        assert cliente.get("/health").json()["ok"]
+        r = cliente.post("/facturas", files={"archivo": ("f.pdf", pdfs["inconsistente"], "application/pdf")})
+        assert r.status_code == 200
+        assert r.json()["decision"] == "revision"
 
 
 def test_pdf_protegido_se_rechaza_sin_caerse(pdfs):
