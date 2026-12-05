@@ -13,7 +13,7 @@ permissions:
 jobs:
   baseline:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     env:
       OPENAI_API_KEY: ''
       ANTHROPIC_API_KEY: ''
@@ -34,6 +34,10 @@ jobs:
         run: |
           set -o pipefail
           python benchmarks/baseline.py --delay 3 --concurrency 1 10 50 100 | tee baseline.json
+      - name: Independent HTTP baseline
+        run: |
+          set -o pipefail
+          python benchmarks/http_baseline.py --delay 3 --concurrency 1 10 50 100 | tee http-baseline.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -41,3 +45,4 @@ jobs:
           path: |
             baseline.json
             ocr-baseline.json
+            http-baseline.json
