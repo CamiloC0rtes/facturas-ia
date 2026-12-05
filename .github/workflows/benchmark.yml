@@ -38,6 +38,10 @@ jobs:
         run: |
           set -o pipefail
           python benchmarks/http_baseline.py --delay 3 --concurrency 1 10 50 100 | tee http-baseline.json
+      - name: Real OCR process concurrency
+        run: |
+          set -o pipefail
+          python benchmarks/ocr_concurrency.py --jobs 8 | tee ocr-concurrency.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -46,3 +50,4 @@ jobs:
             baseline.json
             ocr-baseline.json
             http-baseline.json
+            ocr-concurrency.json
