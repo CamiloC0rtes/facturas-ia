@@ -9,7 +9,7 @@ import asyncio
 import hashlib
 
 from .dian_xml import VALIDADO, cufe, leer_factura_xml, respuesta_dian
-from .models import Hallazgo, Resultado, Severidad
+from .models import FacturaExtraida, Hallazgo, Resultado, Severidad
 from .paquete import PaqueteInvalido, leer_zip
 from .pipeline import Pipeline, cruzar_cufe
 from .texto import PDFProtegido
@@ -70,7 +70,7 @@ class AsyncPipeline:
                 if pdf is None:
                     return self.pipeline._rechazo(nombre, sha, "xml_invalido", "el XML no es una factura UBL legible")
             else:
-                return await self._por_xml(factura, codigo, identificador, pdf, nombre, sha)
+                return await self._por_xml(FacturaExtraida.model_validate(factura), codigo, identificador, pdf, nombre, sha)
         if pdf is None:
             return self.pipeline._rechazo(nombre, sha, "sin_pdf", "no hay PDF ni XML de factura")
         return await self._por_pdf(pdf, nombre, sha)
@@ -134,4 +134,7 @@ _XML_PARSE_ERRORS = (DefusedXmlException, ParseError)
 
 
 def _leer_xml(xml, otros):
-    return leer_factura_xml(xml), respuesta_dian(xml, *otros), cufe(xml)
+    # Transfer plain data across spawn: parameterized Pydantic Campo types
+    # are not reliably pickleable in a fresh interpreter. Decimal/date values
+    # survive model_dump(mode='python') without precision loss.
+    return leer_factura_xml(xml).model_dump(mode="python"), respuesta_dian(xml, *otros), cufe(xml)
