@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from .dian_xml import VALIDADO, cufe, leer_factura_xml, respuesta_dian
 from .extractores import Extractor, ExtractorReglas
 from .models import Cobro, Decision, FacturaExtraida, Hallazgo, Resultado, Severidad
 from .paquete import PaqueteInvalido, leer_zip
-from .texto import PDFProtegido, extraer_texto, imagenes_pdf, ocr_alternativo
+from .texto import PDFProtegido, TextoDocumento, extraer_texto, imagenes_pdf, ocr_alternativo
 from .validacion import (
     comparar,
     verificar_fechas,
@@ -31,6 +32,14 @@ from .validacion import (
 UMBRAL_NITIDEZ = 30.0  # por debajo: pedir reenvío. Calibrar con facturas reales.
 UMBRAL_CONF_OCR = 60.0  # por debajo: siempre a revisión
 PLAZO_DEFECTO = timedelta(days=30)
+
+
+@dataclass
+class PDFPreparado:
+    pdf: bytes
+    doc: TextoDocumento
+    base: dict
+    usar_vision: bool
 
 
 class Pipeline:
@@ -131,6 +140,14 @@ class Pipeline:
 
     # -------------------------------------------------------------- camino PDF
     def _por_pdf(self, pdf: bytes, nombre: str, sha: str) -> Resultado:
+        preparado = self._preparar_pdf(pdf, nombre, sha)
+        if isinstance(preparado, Resultado):
+            return preparado
+        factura = self._extraer_pdf(preparado)
+        hallazgos = self._validar_pdf(preparado, factura)
+        return self._cerrar(preparado.base, factura, hallazgos)
+
+    def _preparar_pdf(self, pdf: bytes, nombre: str, sha: str) -> PDFPreparado | Resultado:
         try:
             doc = extraer_texto(pdf)
         except PDFProtegido as e:
@@ -150,15 +167,15 @@ class Pipeline:
                 Hallazgo(regla="imagen_borrosa", severidad=Severidad.ERROR,
                          mensaje=f"nitidez {doc.calidad:.0f} < {UMBRAL_NITIDEZ:.0f}: solicitar reenvío")])
 
-        # 2. Extracción (IA o reglas). Con visión, el modelo lee la imagen y el texto del
-        #    OCR queda como lectura independiente: el grounding exige que cada número del
-        #    modelo aparezca con los mismos dígitos en el OCR ("la visión propone, el OCR confirma").
-        if usar_vision:
-            factura = self.vision.extraer_imagenes(imagenes_pdf(pdf))
-        else:
-            factura = self.extractor.extraer(doc.texto)
+        return PDFPreparado(pdf=pdf, doc=doc, base=base, usar_vision=usar_vision)
 
-        # 3. Validación determinística
+    def _extraer_pdf(self, preparado: PDFPreparado) -> FacturaExtraida:
+        if preparado.usar_vision:
+            return self.vision.extraer_imagenes(imagenes_pdf(preparado.pdf))
+        return self.extractor.extraer(preparado.doc.texto)
+
+    def _validar_pdf(self, preparado: PDFPreparado, factura: FacturaExtraida) -> list[Hallazgo]:
+        pdf, doc, base, usar_vision = preparado.pdf, preparado.doc, preparado.base, preparado.usar_vision
         hallazgos = verificar_grounding(factura, doc.texto)
         if usar_vision and any(h.regla == "evidencia_inexistente" for h in hallazgos):
             # Tercera lectura: el OCR principal no confirmó algún número de la visión.
@@ -176,8 +193,7 @@ class Pipeline:
             hallazgos.append(Hallazgo(regla="ocr_baja_confianza", severidad=Severidad.ERROR,
                                       mensaje=f"confianza OCR {doc.confianza_ocr:.0f}%"))
 
-        # 4. Decisión y 5. cobro
-        return self._cerrar(base, factura, hallazgos)
+        return hallazgos
 
     def procesar_archivo(self, ruta: str | Path) -> Resultado:
         ruta = Path(ruta)
