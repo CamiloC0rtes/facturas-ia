@@ -26,6 +26,10 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-spa
       - run: pip install -e ".[dev]"
       - run: pytest -q
+      - name: Real OCR baseline
+        run: |
+          set -o pipefail
+          python benchmarks/ocr_baseline.py | tee ocr-baseline.json
       - name: Simulated concurrency baseline
         run: |
           set -o pipefail
@@ -34,4 +38,6 @@ jobs:
         if: always()
         with:
           name: offline-baseline
-          path: baseline.json
+          path: |
+            baseline.json
+            ocr-baseline.json
