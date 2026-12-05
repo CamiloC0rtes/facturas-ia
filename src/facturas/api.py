@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 
+import anyio
+
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import RedirectResponse
 
@@ -23,6 +25,9 @@ def _crear_pipeline() -> Pipeline:
 
 
 pipeline = _crear_pipeline()
+# Transitional safety: one pipeline at a time per process. Its mutable state and
+# PyMuPDF are not safe to share across concurrently running threads.
+_pipeline_limiter = anyio.CapacityLimiter(1)
 
 
 @app.get("/", include_in_schema=False)
@@ -39,11 +44,15 @@ def health() -> dict:
 async def subir_factura(archivo: UploadFile = File(...)) -> Resultado:
     """Acepta el ZIP de la factura electrónica (PDF + XML DIAN), solo el XML o solo el PDF."""
     nombre = (archivo.filename or "").lower()
+    if not nombre.endswith((".zip", ".xml", ".pdf")):
+        raise HTTPException(415, "Se acepta .zip (PDF + XML DIAN), .xml o .pdf")
     datos = await archivo.read()
-    if nombre.endswith(".zip"):
-        return pipeline.procesar_zip(datos, archivo.filename)
-    if nombre.endswith(".xml"):
-        return pipeline.procesar(None, archivo.filename, xml=datos)
-    if nombre.endswith(".pdf"):
+
+    def procesar() -> Resultado:
+        if nombre.endswith(".zip"):
+            return pipeline.procesar_zip(datos, archivo.filename)
+        if nombre.endswith(".xml"):
+            return pipeline.procesar(None, archivo.filename, xml=datos)
         return pipeline.procesar(datos, archivo.filename)
-    raise HTTPException(415, "Se acepta .zip (PDF + XML DIAN), .xml o .pdf")
+
+    return await anyio.to_thread.run_sync(procesar, limiter=_pipeline_limiter)
