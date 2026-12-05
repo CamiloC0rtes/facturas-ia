@@ -1,0 +1,213 @@
+"""Single-delivery worker; scale replicas only within global resource budgets."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from uuid import UUID
+
+from .jobs import JobRepository, LostLease, TERMINAL
+
+logger = logging.getLogger(__name__)
+
+
+def decode_message(body: bytes):
+    if len(body) > 4096:
+        raise ValueError("oversized notification")
+    data = json.loads(body)
+    if not isinstance(data, dict) or data.get("schema_version") != 1 or data.get("event_type") != "job.accepted":
+        raise ValueError("unsupported notification")
+    UUID(data["event_id"])
+    return UUID(data["tenant_id"]), UUID(data["job_id"])
+
+
+class Worker:
+    def __init__(self, repository, processor, *, lease_seconds=90, heartbeat_seconds=20,
+                 deadline_seconds=180):
+        if not 0 < heartbeat_seconds < lease_seconds / 2 or deadline_seconds <= 0:
+            raise ValueError("invalid worker timing")
+        self.repository = repository
+        self.processor = processor
+        self.lease_seconds = lease_seconds
+        self.heartbeat_seconds = heartbeat_seconds
+        self.deadline_seconds = deadline_seconds
+
+    async def _heartbeat(self, job):
+        while True:
+            await asyncio.sleep(self.heartbeat_seconds)
+            if not await self.repository.heartbeat(job, self.lease_seconds):
+                raise LostLease()
+
+    async def _process(self, job):
+        processing = asyncio.create_task(self.processor(job))
+        heartbeat = asyncio.create_task(self._heartbeat(job))
+        try:
+            async with asyncio.timeout(self.deadline_seconds):
+                done, _ = await asyncio.wait((processing, heartbeat),
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if heartbeat in done:
+                    # Prioritize lost ownership or DB uncertainty over completion.
+                    heartbeat.result()
+                    raise LostLease()
+                return processing.result()
+        finally:
+            for task in (processing, heartbeat):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(processing, heartbeat, return_exceptions=True)
+
+    async def handle(self, message):
+        try:
+            tenant, job_id = decode_message(message.body)
+        except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+            await message.reject(requeue=False)
+            return
+        try:
+            job = await self.repository.claim(tenant, job_id, lease_seconds=self.lease_seconds)
+            if job is None:
+                status = await self.repository.disposition(tenant, job_id)
+                if status is None:
+                    await message.reject(requeue=False)
+                else:
+                    # Terminal or recoverable by the mandatory DB reconciler:
+                    # pending/delayed jobs are renotified; expired owners reviewed.
+                    await message.ack()
+                return
+            try:
+                result = await self._process(job)
+            except LostLease:
+                # No stale commit. Reconciler resolves the durable job.
+                await message.reject(requeue=False)
+                return
+            except Exception as exc:
+                logger.warning("job processing uncertain: %s", type(exc).__name__)
+                await self.repository.complete(job, "REVIEW_REQUIRED", None,
+                                               "PROCESSING_UNCERTAIN")
+            else:
+                # Until fiscal identity and currency are independently verified,
+                # never expose an automatic draft in the durable path.
+                from .models import Decision, Hallazgo, Severidad
+                if result.decision == Decision.AUTOMATICO:
+                    result.decision = Decision.REVISION
+                    result.cobro = None
+                    result.hallazgos.append(Hallazgo(
+                        regla="identidad_fiscal_pendiente", severidad=Severidad.ERROR,
+                        mensaje="Identidad fiscal y moneda requieren verificacion independiente"))
+                status = "FAILED" if result.decision == Decision.RECHAZADO else "REVIEW_REQUIRED"
+                await self.repository.complete(job, status,
+                                               result.model_dump(mode="json", exclude={"texto"}))
+            # All successful processing paths commit before acknowledging.
+            await message.ack()
+        except asyncio.CancelledError:
+            # Channel close redelivers unacknowledged messages; lease remains durable.
+            raise
+        except Exception as exc:
+            logger.warning("delivery failed: %s", type(exc).__name__)
+            if not message.processed:
+                # Avoid hot requeue loops. PostgreSQL is source of recovery.
+                await message.reject(requeue=False)
+
+
+class PipelineProcessor:
+    def __init__(self, ocr, extractor=None):
+        self.ocr = ocr
+        self.extractor = extractor
+
+    async def __call__(self, job):
+        from .extractores import ExtractorReglas
+        from .pipeline import Pipeline
+        from .pipeline_async import AsyncPipeline
+
+        # One fresh pipeline per job: no process-local cross-tenant dedup state.
+        pipe = AsyncPipeline(Pipeline(extractor=self.extractor or ExtractorReglas(),
+                                      segundo=ExtractorReglas() if self.extractor else None),
+                             self.ocr, llm_concurrency=1)
+        if job.media_type == "zip":
+            return await pipe.procesar_zip(job.payload, job.filename)
+        if job.media_type == "xml":
+            return await pipe.procesar(None, job.filename, xml=job.payload)
+        if job.media_type == "pdf":
+            return await pipe.procesar(job.payload, job.filename)
+        raise ValueError("unsupported stored media type")
+
+
+async def reconcile(repository, stop):
+    while not stop.is_set():
+        try:
+            await repository.recover_expired()
+            await repository.reconcile_pending()
+        except Exception as exc:
+            logger.warning("job reconciliation failed: %s", type(exc).__name__)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=5)
+        except TimeoutError:
+            pass
+
+
+async def consume(queue, worker, stop):
+    # A single delivery at a time; prefetch=1. Stop intake before draining.
+    async with queue.iterator() as iterator:
+        while not stop.is_set():
+            next_message = asyncio.create_task(anext(iterator))
+            stopping = asyncio.create_task(stop.wait())
+            try:
+                done, _ = await asyncio.wait((next_message, stopping),
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if stopping in done:
+                    if next_message.done() and not next_message.cancelled():
+                        message = next_message.result()
+                        await message.reject(requeue=True)
+                    break
+                message = next_message.result()
+            finally:
+                for task in (next_message, stopping):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(next_message, stopping, return_exceptions=True)
+            await worker.handle(message)
+
+
+async def main():
+    import aio_pika
+    from psycopg_pool import AsyncConnectionPool
+    from .broker import topology
+    from .ocr_pool import OCRPool
+    from .runtime import shutdown_event
+    from .extractores_async import extractor_llm_async
+
+    stop = shutdown_event()
+    # No paid provider by default. Explicit opt-in only; no blind retries.
+    llm_provider = os.getenv("FACTURAS_WORKER_LLM")
+    llm = extractor_llm_async(llm_provider) if llm_provider else None
+    ocr = None
+    try:
+        ocr = OCRPool(int(os.getenv("FACTURAS_OCR_WORKERS", "2")),
+                      int(os.getenv("FACTURAS_OCR_THREADS", "1")))
+        async with AsyncConnectionPool(os.environ["FACTURAS_DATABASE_URL"],
+                                       min_size=1, max_size=4, timeout=5, open=False) as pool:
+            await pool.wait(timeout=10)
+            repository = JobRepository(pool)
+            connection = await aio_pika.connect_robust(os.environ["FACTURAS_AMQP_URL"], timeout=10)
+            async with connection:
+                channel = await connection.channel()
+                await channel.set_qos(prefetch_count=1)
+                _, queue = await topology(channel)
+                recovery = asyncio.create_task(reconcile(repository, stop))
+                try:
+                    await consume(queue, Worker(repository, PipelineProcessor(ocr, llm)), stop)
+                finally:
+                    stop.set()
+                    await recovery
+    finally:
+        try:
+            if ocr is not None:
+                await ocr.aclose()
+        finally:
+            if llm is not None:
+                await llm.aclose()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(main())
