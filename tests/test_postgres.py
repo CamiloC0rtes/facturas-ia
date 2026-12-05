@@ -70,9 +70,24 @@ def test_admission_transaction_rollback(dsn):
         import psycopg
         tenant = uuid4()
         repo = AdmissionRepository(pool)
-        # PostgreSQL rejects NUL in text; failure occurs on INSERT uploads.
-        with pytest.raises(psycopg.Error):
-            await repo.admit(tenant, "retry", "bad\x00.pdf", "pdf", b"fixture")
+        # Inject a tenant-specific database failure on the final write.
+        # This exercises rollback of uploads, jobs AND idempotency after all three
+        # inserts have already succeeded inside the transaction.
+        from psycopg import sql
+        constraint = "test_outbox_failure_" + tenant.hex
+        async with pool.connection() as conn:
+            await conn.execute(sql.SQL(
+                "ALTER TABLE outbox_events ADD CONSTRAINT {} CHECK (tenant_id <> {}::uuid)"
+            ).format(sql.Identifier(constraint), sql.Literal(str(tenant))))
+        try:
+            with pytest.raises(psycopg.errors.CheckViolation):
+                await repo.admit(tenant, "retry", "good.pdf", "pdf", b"fixture")
+            for table in ("uploads", "processing_jobs", "request_idempotency", "outbox_events"):
+                assert await count(pool, tenant, table) == 0
+        finally:
+            async with pool.connection() as conn:
+                await conn.execute(sql.SQL("ALTER TABLE outbox_events DROP CONSTRAINT {}")
+                                   .format(sql.Identifier(constraint)))
         for table in ("uploads", "processing_jobs", "request_idempotency", "outbox_events"):
             assert await count(pool, tenant, table) == 0
         retry = await repo.admit(tenant, "retry", "good.pdf", "pdf", b"fixture")
