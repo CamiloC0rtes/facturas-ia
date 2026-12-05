@@ -16,14 +16,19 @@ import httpx
 
 def serve(delay, port):
     from facturas import api
-    from facturas.pipeline import Pipeline
+    from contextlib import asynccontextmanager
+    from simulated_provider import install_simulation
     import uvicorn
 
-    def simulated(*args, **kwargs):
-        time.sleep(delay)
-        return Pipeline()._rechazo("synthetic.pdf", "synthetic", "benchmark", "simulated")
+    original = api.app.router.lifespan_context
 
-    api.pipeline.procesar = simulated
+    @asynccontextmanager
+    async def lifespan(app):
+        async with original(app):
+            install_simulation(app, delay)
+            yield
+
+    api.app.router.lifespan_context = lifespan
     uvicorn.run(api.app, host="127.0.0.1", port=port, workers=1, log_level="warning")
 
 
@@ -60,7 +65,7 @@ async def measure(url, pid, n, delay):
         async def request(i):
             await gate.wait()
             try:
-                response = await client.post("/facturas", files={"archivo": (f"{i}.pdf", b"synthetic")})
+                response = await client.post("/facturas", files={"archivo": (f"{i}.pdf", f"synthetic-{n}-{origin}-{i}".encode("ascii"))})
                 codes[str(response.status_code)] += 1
                 if response.status_code == 200:
                     successful.append(time.perf_counter() - origin)
@@ -137,6 +142,8 @@ async def main(args):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     env = dict(os.environ)
+    env["FACTURAS_LLM_CONCURRENCY"] = "10"
+    env["FACTURAS_MAX_INFLIGHT"] = str(max(args.concurrency))
     for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTURAS_LLM"):
         env.pop(key, None)
     proc = subprocess.Popen([sys.executable, __file__, "--serve", "--delay", str(args.delay), "--port", str(port)], env=env)
@@ -157,7 +164,7 @@ async def main(args):
         results = [await measure(url, proc.pid, n, args.delay) for n in args.concurrency]
         print(json.dumps({"python": platform.python_version(), "platform": platform.platform(),
                           "logical_cpus": os.cpu_count(), "simulation_delay_seconds": args.delay,
-                          "workers": 1, "results": results}, indent=2))
+                          "workers": 1, "llm_concurrency": 10, "simulation": "async provider and synthetic OCR", "results": results}, indent=2))
         if any(r["status_counts"] != {"200": r["concurrency"]} or not r["health_attempts"] for r in results):
             raise SystemExit(1)
         if sys.platform.startswith("linux") and any(r["resource_samples"] < 2 for r in results):
