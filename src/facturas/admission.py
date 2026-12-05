@@ -90,3 +90,14 @@ class AdmissionRepository:
             if row is None:
                 return None
             return dict(zip(("job_id", "status", "error_code", "created_at", "updated_at"), row))
+
+    async def result(self, tenant_id: UUID, job_id: UUID):
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("""
+                SELECT status, result, error_code FROM processing_jobs
+                WHERE tenant_id=%s AND job_id=%s
+            """, (tenant_id, job_id))
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            return dict(zip(("status", "result", "error_code"), row))
