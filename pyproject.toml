@@ -25,11 +25,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+postgres = ["psycopg[binary,pool]>=3.2,<4"]
 ui = ["streamlit>=1.35", "pandas>=2.0", "pillow>=10"]
 dev = ["pytest>=8", "httpx>=0.27", "reportlab>=4.1", "facturas-ia[ui]"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+facturas = ["migrations/*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
