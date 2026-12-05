@@ -43,3 +43,41 @@ Protocolo: concurrencia 1/10/50/100, un proceso API, proveedor simulado 3 s, reg
 6. Tests de regresión, salud bajo carga, cancelación y límites.
 
 Gate PR-01: CI existente y benchmark ejecutados, resultados registrados. Pendiente inventario exhaustivo, fixtures XML/ZIP, benchmark OCR y métricas de recursos. No se afirma que el gate esté aprobado.
+
+
+## Evidencia de ejecución — 2026-12-05
+
+Commit evaluado: `53753644f4753b7a6ab72c29a62f157d24d976f8`.
+- [CI #36](https://github.com/CamiloC0rtes/facturas-ia/actions/runs/47483526055): success.
+- [Offline baseline #3](https://github.com/CamiloC0rtes/facturas-ia/actions/runs/47483526034): success; 68 tests passed en 48.03 s; ambos benchmarks y subida de artefactos exitosos.
+- Entorno: Linux Azure, Python 3.12.16, 4 CPU lógicas, OpenCV 4 threads, Tesseract 5.5.0.
+
+| Concurrencia nominal | Tiempo lote (s) | req/s | p95 medido (s) | Lag máximo (s) | HTTP 200 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 3.005 | 0.3328 | 3.0045 | 2.955 | 1 |
+| 10 | 30.012 | 0.3332 | 3.0013 | 29.962 | 10 |
+| 50 | 150.058 | 0.3332 | 3.0012 | 150.008 | 50 |
+| 100 | 300.117 | 0.3332 | 3.0014 | 300.067 | 100 |
+
+**Limitación crítica:** ASGITransport comparte el event loop de la aplicación. El cronómetro individual comienza dentro de cada corrutina, después de posibles esperas de scheduling; por eso el p95 ~3 s no representa la latencia de una ráfaga simultánea externa. El tiempo total y throughput sí caracterizan la serialización en esta prueba. Los 200 corresponden a respuestas HTTP simuladas, no a facturas aprobadas. No se midió /health bajo carga. Para una comparación válida, añadir un reloj común de llegada para latencia desde oferta y un benchmark independiente contra Uvicorn real con sondas /health; conservar esta medición histórica.
+
+| Caso sintético (3 repeticiones) | Media | Decisión |
+|---|---:|---|
+| PDF nativo | 3.87 ms | automático |
+| PDF escaneado | 2.972 s | automático |
+| PDF borroso | 3.025 s | rechazado |
+| PDF inconsistente | 2.19 ms | revisión |
+| XML | 0.365 ms | automático |
+| ZIP | 2.23 ms | automático |
+
+RSS máximo del proceso: 470396 KiB (~459 MiB). RSS de hijos reportado por separado, no sumar máximos como si fueran simultáneos. CPU del proceso Python en OCR: ~9.75 s por ~3 s de reloj, compatible con paralelismo nativo; no es consumo total del árbol de procesos. Medir escalado con límites de threads nativos antes de fijar número de procesos. Tres repeticiones por fixture no estiman percentiles de producción; sin dataset privado ni LLM real.
+
+### Gate actualizado
+- [x] Auditoría estática e inventario inicial.
+- [x] CI y suite de pruebas existentes exitosos en el commit evaluado.
+- [x] Benchmarks simulados y OCR real ejecutados, con fixtures XML/ZIP y recursos básicos.
+- [x] Resultados y limitaciones documentados.
+- [ ] Medir latencias de llegada externas y /health durante carga, con cliente separado de Uvicorn.
+- [ ] Revisar inventario exhaustivo y validar métricas de recursos durante concurrencia, no solo OCR aislado.
+
+Estado: PR-01 avanzado; no aprobar merge ni iniciar PR-02 hasta completar las mediciones pendientes. No se modificaron reglas fiscales ni código productivo.
