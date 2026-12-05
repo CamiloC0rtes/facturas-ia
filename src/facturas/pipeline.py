@@ -64,8 +64,13 @@ class Pipeline:
         sha = hashlib.sha256((xml or b"") + (pdf or b"")).hexdigest()
         if sha in self._vistos:
             return self._rechazo(nombre, sha, "duplicado", "archivo ya procesado")
+        resultado = self._procesar_documento(pdf, nombre, xml, otros_xml, sha)
+        # Only completed attempts are marked seen. A raised exception can be retried.
         self._vistos.add(sha)
+        return resultado
 
+    def _procesar_documento(self, pdf: bytes | None, nombre: str, xml: bytes | None,
+                            otros_xml: list[bytes] | None, sha: str) -> Resultado:
         if xml is not None:
             try:
                 return self._por_xml(xml, pdf, nombre, sha, otros_xml or [])
