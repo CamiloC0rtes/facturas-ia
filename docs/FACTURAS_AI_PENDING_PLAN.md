@@ -4,7 +4,7 @@
 **Repositorio:** [CamiloC0rtes/facturas-ia](https://github.com/CamiloC0rtes/facturas-ia)  
 **Base verificada:** `main` en `27a3c0eac82a140387da921ae90d29837d6d1048`  
 **Avance por entregas:** 4/11 integradas (36,36 %). No equivale a porcentaje de esfuerzo ni a preparación productiva.  
-**Próximo paso:** PR-05, checkpoints durables.
+**Próximo paso:** PR-05b, finalización transaccional con identidad verificada. PR-05a (checkpoints) en la rama `feature/pr-05-durable-checkpoints`, PR en draft hasta validar CI.
 
 Este documento es el handoff operativo actualizado. Complementa el plan original `docs/FACTURAS_AI_IMPLEMENTATION_PLAN.md`. La numeración del plan original difiere de la ejecución real porque admisión/outbox se incorporaron en PR-03 y RabbitMQ/API de resultados en PR-04. Para las entregas futuras prevalece la numeración de este documento. No repetir PR-01 a PR-04.
 
@@ -16,7 +16,8 @@ Este documento es el handoff operativo actualizado. Complementa el plan original
 | [#2](https://github.com/CamiloC0rtes/facturas-ia/pull/2) | Pipeline async, clientes async y pool OCR | Integrado |
 | [#3](https://github.com/CamiloC0rtes/facturas-ia/pull/3) | PostgreSQL, admisión durable, identidad fiscal y outbox | Integrado |
 | [#4](https://github.com/CamiloC0rtes/facturas-ia/pull/4) | RabbitMQ, relay, worker, fencing y consulta de resultados | Integrado |
-| PR-05 | Checkpoints y finalización transaccional | Pendiente |
+| PR-05a | Checkpoints, intención LLM, reintento seguro y presupuesto | En revisión (draft) |
+| PR-05b | Finalización transaccional e identidad verificada | Pendiente |
 | PR-06 | Ledger de inferencias y control de ambigüedad | Pendiente |
 | PR-07 | Resiliencia, límites, cuotas y retries | Pendiente |
 | PR-08 | Seguridad, privacidad y calidad fiscal | Pendiente |
@@ -72,16 +73,18 @@ El endpoint legado POST /facturas continúa retornando Resultado y mantiene su d
 
 **Rama propuesta:** `feature/pr-05-durable-checkpoints`. Partir de main actual tras comprobar SHA y PR abiertos. Prioridad inmediata.
 
+PR-05 se divide en dos entregas: **PR-05a** (checkpoints, intención, reconciliador, presupuesto; ver `docs/checkpoints.md`) y **PR-05b** (finalización transaccional e identidad verificada). Marcados abajo los puntos cubiertos por PR-05a. Decisiones de PR-05a: se persisten solo las etapas costosas (TEXT_READY, LLM_INTENT, EXTRACTED); parseo XML y validación se recalculan por ser locales y deterministas. Fallo local con presupuesto disponible pasa a RETRY_PENDING con backoff; agotado, a REVIEW_REQUIRED (`ATTEMPTS_EXHAUSTED`) para que una persona lo vea.
+
 ### Diseño
 
-- [ ] Crear migración 003 (o siguiente número libre) para `stage_artifacts`, con tenant/job, etapa, hash de entrada, versión de algoritmo/esquema, resultado tipado, timestamp y constraint único. FK compuesta al job. No editar migraciones aplicadas.
-- [ ] Definir contratos para PARSED, TEXT_READY, EXTRACTED, VALIDATED y resultado terminal; usar un artefacto o referencia durable para cada salida relevante. Para ZIP conservar hash/orden de componentes, semántica actual de una factura por paquete.
-- [ ] Clave de reutilización basada en bytes, parámetros, versiones y dependencias previas. No reutilizar outputs entre tenants ni con inputs incompatibles. Decimal/date mediante representación exacta.
-- [ ] Repositorio de lectura y escritura con verificación de lease_owner, version y vigencia; comprobar fencing y guardar dentro de una única transacción. Un worker obsoleto no puede escribir ni checkpoint ni resultado. No mantener transacciones durante OCR/LLM.
-- [ ] Refactorizar PipelineProcessor/AsyncPipeline para separar etapas sin cambiar reglas del dominio; preservar API v1, CLI, Streamlit y benchmarks. Reutilizar OCRPool y clientes.
-- [ ] Reanudar desde último artefacto compatible; una etapa incompleta puede repetirse si es local y determinista.
-- [ ] Distinguir durablemente tramo seguro de posible llamada externa. Antes de enviar una inferencia registrar marcador de intención en transacción. Si cae después de intención y antes de respuesta persistida, revisión conservadora (PR-06 implementará ledger completo). No habilitar retries pagos ciegos ni inferir que falta de checkpoint significa que no hubo llamada.
-- [ ] Cambiar reconciliador: recuperar trabajos con etapas locales seguras o extracción ya persistida mediante transición fenced a RETRY_PENDING/PENDING y creación de outbox en misma transacción; los ambiguos continúan REVIEW_REQUIRED. Mantener presupuesto de intentos para evitar bucles.
+- [x] Crear migración 003 (o siguiente número libre) para `stage_artifacts`, con tenant/job, etapa, hash de entrada, versión de algoritmo/esquema, resultado tipado, timestamp y constraint único. FK compuesta al job. No editar migraciones aplicadas.
+- [~] (Parcial en PR-05a: TEXT_READY y EXTRACTED; PARSED/VALIDATED se recalculan) Definir contratos para PARSED, TEXT_READY, EXTRACTED, VALIDATED y resultado terminal; usar un artefacto o referencia durable para cada salida relevante. Para ZIP conservar hash/orden de componentes, semántica actual de una factura por paquete.
+- [x] Clave de reutilización basada en bytes, parámetros, versiones y dependencias previas. No reutilizar outputs entre tenants ni con inputs incompatibles. Decimal/date mediante representación exacta.
+- [x] Repositorio de lectura y escritura con verificación de lease_owner, version y vigencia; comprobar fencing y guardar dentro de una única transacción. Un worker obsoleto no puede escribir ni checkpoint ni resultado. No mantener transacciones durante OCR/LLM.
+- [x] (Mediante hooks opcionales `stages`; sin ellos el comportamiento es idéntico) Refactorizar PipelineProcessor/AsyncPipeline para separar etapas sin cambiar reglas del dominio; preservar API v1, CLI, Streamlit y benchmarks. Reutilizar OCRPool y clientes.
+- [x] Reanudar desde último artefacto compatible; una etapa incompleta puede repetirse si es local y determinista.
+- [x] Distinguir durablemente tramo seguro de posible llamada externa. Antes de enviar una inferencia registrar marcador de intención en transacción. Si cae después de intención y antes de respuesta persistida, revisión conservadora (PR-06 implementará ledger completo). No habilitar retries pagos ciegos ni inferir que falta de checkpoint significa que no hubo llamada.
+- [x] Cambiar reconciliador: recuperar trabajos con etapas locales seguras o extracción ya persistida mediante transición fenced a RETRY_PENDING/PENDING y creación de outbox en misma transacción; los ambiguos continúan REVIEW_REQUIRED. Mantener presupuesto de intentos para evitar bucles.
 - [ ] Finalización: bloqueo del job, validación de fencing, identidad fiscal, borrador, asociación y resultado/estado en una transacción. Ante conflicto fiscal/monetario, rollback del intento de borrador y persistir revisión mediante savepoint o transacción segura. No generar un borrador únicamente por decisión automática del extractor.
 - [ ] Introducir interfaz para identidad verificada (país, tipo, NIT, prefijo explícito, consecutivo, CUFE opcional, moneda, deudor, importe y vencimiento). No inventar estos valores. Verificación criptográfica y política fiscal productiva se cierran en PR-08; hasta entonces usar fixtures/verificación explícita y revisión para identidades no verificadas.
 - [ ] Guardar resultado final sin OCR completo en respuesta pública; proteger también evidencia y artefactos persistidos. No loguear contenido.
@@ -92,10 +95,10 @@ El endpoint legado POST /facturas continúa retornando Resultado y mantiene su d
 
 ### Gates
 
-- [ ] Caída después de OCR persistido: reanudación sin repetir OCR.
-- [ ] Caída después de extracción persistida: sin repetir inferencia.
-- [ ] Intención externa sin respuesta: revisión/ambigüedad, no retry automático.
-- [ ] Dos workers, lease expirado o hash/versión cambiada: no escrituras obsoletas; invalidación correcta.
+- [x] Caída después de OCR persistido: reanudación sin repetir OCR.
+- [x] Caída después de extracción persistida: sin repetir inferencia.
+- [x] Intención externa sin respuesta: revisión/ambigüedad, no retry automático.
+- [x] Dos workers, lease expirado o hash/versión cambiada: no escrituras obsoletas; invalidación correcta.
 - [ ] Commit final perdido o ACK perdido: un borrador para identidad verificada, sin duplicado.
 - [ ] Conflicto de CUFE, monto, moneda o deudor: revisión sin sobrescritura.
 - [ ] Regresión PDF/XML/ZIP y pipeline legado; CI PostgreSQL/RabbitMQ y offline completos.
@@ -252,5 +255,7 @@ Actualiza este MD al cerrar cada PR y agrega evidencia de CI/merge.
 - [ ] CI final del SHA exacto validado y merge confirmado.
 - [ ] Evidencia técnica, riesgos y limitaciones documentados.
 - [ ] Actualización de este handoff y siguiente acción concreta.
+
+**Actualización PR-05a:** implementado en `feature/pr-05-durable-checkpoints`; suite completa local con PostgreSQL 16 y RabbitMQ reales: 103 passed, 0 skipped. Pendiente: CI del SHA final y merge.
 
 **Estado al guardar este documento:** PR-05 aún no iniciado. Solo PR-01 a PR-04 están integrados. El sistema durable admite y procesa trabajos en modo conservador; no está autorizado para producción pública, inferencias pagadas ni cobros reales.

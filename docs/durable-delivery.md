@@ -38,8 +38,9 @@ fencing. It acknowledges after a terminal commit, or acknowledges a duplicate
 only when the durable job is known and the reconciler can recover it.
 Invalid/failed deliveries are rejected to the DLQ without immediate requeue.
 
-The reconciler is mandatory: it marks expired processing leases for human
-review (external calls may have been charged) and regenerates notifications
+The reconciler is mandatory: it resolves expired processing leases (since
+PR-05a, see docs/checkpoints.md: delayed retry only when no external call is
+unanswered and budget remains; otherwise human review) and regenerates notifications
 for pending jobs whose last confirmed event is older than the grace period.
 A lost or dead-lettered notification is not a terminal job failure.
 A queue with large backlog can receive additional notifications from this
@@ -72,6 +73,6 @@ reconnect or hard process-kill recovery. Use only fresh disposable services
 when setting FACTURAS_TEST_DELIVERY_DATABASE_URL and FACTURAS_TEST_AMQP_URL.
 
 Quorum queues on one node are not highly available. DLQ is diagnostic;
-PostgreSQL is authoritative. No production HA, distributed quotas, durable
-stage checkpoints, inference ledger, authenticated multi-tenant rollout,
+PostgreSQL is authoritative. No production HA, distributed quotas,
+inference ledger, authenticated multi-tenant rollout,
 retention or real charge integration yet. Do not deploy this MVP publicly.

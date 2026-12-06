@@ -34,8 +34,11 @@ class Repository:
         self.commit_error = commit_error
         self.lease = lease
         self.commits = []
+        self.releases = []
+        self.claims = []
 
     async def claim(self, *args, **kwargs):
+        self.claims.append(kwargs.get("checkpointed"))
         return SimpleNamespace() if self.claimable else None
 
     async def disposition(self, *args):
@@ -43,6 +46,11 @@ class Repository:
 
     async def heartbeat(self, *args):
         return self.lease
+
+    async def release_after_failure(self, job, error_code="LOCAL_STAGE_FAILED"):
+        assert not self.message.actions
+        self.releases.append(error_code)
+        return "RETRY_PENDING"
 
     async def complete(self, job, status, result, error_code=None):
         assert not self.message.actions
@@ -117,6 +125,58 @@ def test_invalid_notification_goes_to_dead_letter():
     async def scenario():
         message = Message(b"invalid")
         await Worker(Repository(message), process).handle(message)
+        assert message.actions == [("reject", False)]
+
+    asyncio.run(scenario())
+
+
+class Checkpointed:
+    durable_checkpoints = True
+
+    def __init__(self, error):
+        self.error = error
+
+    async def __call__(self, job):
+        raise self.error
+
+
+def test_checkpointed_failure_is_released_by_database_policy():
+    async def scenario():
+        for error in (RuntimeError("local"), TimeoutError()):
+            message = Message()
+            repo = Repository(message)
+            await Worker(repo, Checkpointed(error)).handle(message)
+            assert repo.claims == [True]
+            assert repo.releases == ["LOCAL_STAGE_FAILED"]
+            assert not repo.commits
+            assert message.actions == ["ack"]
+
+    asyncio.run(scenario())
+
+
+def test_unchecked_processor_failure_stays_conservative():
+    async def scenario():
+        message = Message()
+        repo = Repository(message)
+        async def fails(job):
+            raise RuntimeError("unknown side effects")
+        await Worker(repo, fails).handle(message)
+        assert repo.claims == [False]
+        assert not repo.releases
+        assert repo.commits == [("REVIEW_REQUIRED", None, "PROCESSING_UNCERTAIN")]
+        assert message.actions == ["ack"]
+
+    asyncio.run(scenario())
+
+
+def test_lost_lease_during_release_never_acks():
+    async def scenario():
+        message = Message()
+        repo = Repository(message)
+        async def lost(job, error_code=None):
+            raise LostLease()
+        repo.release_after_failure = lost
+        await Worker(repo, Checkpointed(RuntimeError())).handle(message)
         assert message.actions == [("reject", False)]
 
     asyncio.run(scenario())
