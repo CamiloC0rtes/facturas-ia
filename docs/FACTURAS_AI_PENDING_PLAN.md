@@ -4,7 +4,7 @@
 **Repositorio:** [CamiloC0rtes/facturas-ia](https://github.com/CamiloC0rtes/facturas-ia)  
 **Base verificada:** `main` en `27a3c0eac82a140387da921ae90d29837d6d1048`  
 **Avance por entregas:** 4/11 integradas (36,36 %). No equivale a porcentaje de esfuerzo ni a preparación productiva.  
-**Próximo paso:** PR-05b, finalización transaccional con identidad verificada. PR-05a (checkpoints) en la rama `feature/pr-05-durable-checkpoints`, PR en draft hasta validar CI.
+**Próximo paso:** revisar y fusionar PR-05a (#5) y PR-05b (#6, apilado sobre #5); luego PR-06, ledger de inferencias.
 
 Este documento es el handoff operativo actualizado. Complementa el plan original `docs/FACTURAS_AI_IMPLEMENTATION_PLAN.md`. La numeración del plan original difiere de la ejecución real porque admisión/outbox se incorporaron en PR-03 y RabbitMQ/API de resultados en PR-04. Para las entregas futuras prevalece la numeración de este documento. No repetir PR-01 a PR-04.
 
@@ -17,7 +17,7 @@ Este documento es el handoff operativo actualizado. Complementa el plan original
 | [#3](https://github.com/CamiloC0rtes/facturas-ia/pull/3) | PostgreSQL, admisión durable, identidad fiscal y outbox | Integrado |
 | [#4](https://github.com/CamiloC0rtes/facturas-ia/pull/4) | RabbitMQ, relay, worker, fencing y consulta de resultados | Integrado |
 | PR-05a | Checkpoints, intención LLM, reintento seguro y presupuesto | En revisión (draft) |
-| PR-05b | Finalización transaccional e identidad verificada | Pendiente |
+| PR-05b | Finalización transaccional e identidad verificada | En revisión (draft, sobre PR-05a) |
 | PR-06 | Ledger de inferencias y control de ambigüedad | Pendiente |
 | PR-07 | Resiliencia, límites, cuotas y retries | Pendiente |
 | PR-08 | Seguridad, privacidad y calidad fiscal | Pendiente |
@@ -85,9 +85,9 @@ PR-05 se divide en dos entregas: **PR-05a** (checkpoints, intención, reconcilia
 - [x] Reanudar desde último artefacto compatible; una etapa incompleta puede repetirse si es local y determinista.
 - [x] Distinguir durablemente tramo seguro de posible llamada externa. Antes de enviar una inferencia registrar marcador de intención en transacción. Si cae después de intención y antes de respuesta persistida, revisión conservadora (PR-06 implementará ledger completo). No habilitar retries pagos ciegos ni inferir que falta de checkpoint significa que no hubo llamada.
 - [x] Cambiar reconciliador: recuperar trabajos con etapas locales seguras o extracción ya persistida mediante transición fenced a RETRY_PENDING/PENDING y creación de outbox en misma transacción; los ambiguos continúan REVIEW_REQUIRED. Mantener presupuesto de intentos para evitar bucles.
-- [ ] Finalización: bloqueo del job, validación de fencing, identidad fiscal, borrador, asociación y resultado/estado en una transacción. Ante conflicto fiscal/monetario, rollback del intento de borrador y persistir revisión mediante savepoint o transacción segura. No generar un borrador únicamente por decisión automática del extractor.
-- [ ] Introducir interfaz para identidad verificada (país, tipo, NIT, prefijo explícito, consecutivo, CUFE opcional, moneda, deudor, importe y vencimiento). No inventar estos valores. Verificación criptográfica y política fiscal productiva se cierran en PR-08; hasta entonces usar fixtures/verificación explícita y revisión para identidades no verificadas.
-- [ ] Guardar resultado final sin OCR completo en respuesta pública; proteger también evidencia y artefactos persistidos. No loguear contenido.
+- [x] Finalización: bloqueo del job, validación de fencing, identidad fiscal, borrador, asociación y resultado/estado en una transacción. Ante conflicto fiscal/monetario, rollback del intento de borrador y persistir revisión mediante savepoint o transacción segura. No generar un borrador únicamente por decisión automática del extractor.
+- [x] Introducir interfaz para identidad verificada (país, tipo, NIT, prefijo explícito, consecutivo, CUFE opcional, moneda, deudor, importe y vencimiento). No inventar estos valores. Verificación criptográfica y política fiscal productiva se cierran en PR-08; hasta entonces usar fixtures/verificación explícita y revisión para identidades no verificadas.
+- [x] Guardar resultado final sin OCR completo en respuesta pública; proteger también evidencia y artefactos persistidos. No loguear contenido.
 
 ### Archivos sugeridos
 
@@ -99,9 +99,9 @@ PR-05 se divide en dos entregas: **PR-05a** (checkpoints, intención, reconcilia
 - [x] Caída después de extracción persistida: sin repetir inferencia.
 - [x] Intención externa sin respuesta: revisión/ambigüedad, no retry automático.
 - [x] Dos workers, lease expirado o hash/versión cambiada: no escrituras obsoletas; invalidación correcta.
-- [ ] Commit final perdido o ACK perdido: un borrador para identidad verificada, sin duplicado.
-- [ ] Conflicto de CUFE, monto, moneda o deudor: revisión sin sobrescritura.
-- [ ] Regresión PDF/XML/ZIP y pipeline legado; CI PostgreSQL/RabbitMQ y offline completos.
+- [x] Commit final perdido o ACK perdido: un borrador para identidad verificada, sin duplicado.
+- [x] Conflicto de CUFE, monto, moneda o deudor: revisión sin sobrescritura.
+- [x] Regresión PDF/XML/ZIP y pipeline legado; CI PostgreSQL/RabbitMQ y offline completos.
 
 ## 3. PR-06 — Ledger durable de inferencias (P0)
 
@@ -213,7 +213,7 @@ PR-05 se divide en dos entregas: **PR-05a** (checkpoints, intención, reconcilia
 | Riesgo o decisión | Tratamiento |
 |---|---|
 | Worker perdido tras LLM | Revisión conservadora hasta PR-06; UNKNOWN sin retry ciego |
-| Identidad fiscal/moneda no verificadas | PR-05 interfaz y PR-08 verificación; no activar borrador automático sin aprobación |
+| Identidad fiscal/moneda no verificadas | Interfaz y finalización en PR-05b; verificación estructural sin firma solo para fixtures. Firma/DIAN en PR-08; no activar borrador automático con datos reales sin aprobación |
 | Dedup v1 en memoria y v1 sin auth productiva | Mantener compatibilidad local; restringir antes de exposición |
 | BYTEA y WAL/backups | Medir tamaño, definir retención y evaluar object storage |
 | Reconciliador puede amplificar notificaciones bajo backlog | PR-07 límites/generaciones |
@@ -255,6 +255,8 @@ Actualiza este MD al cerrar cada PR y agrega evidencia de CI/merge.
 - [ ] CI final del SHA exacto validado y merge confirmado.
 - [ ] Evidencia técnica, riesgos y limitaciones documentados.
 - [ ] Actualización de este handoff y siguiente acción concreta.
+
+**Actualización PR-05b:** finalización transaccional en `feature/pr-05b-fiscal-finalization` (ver `docs/fiscal-finalization.md`). Política de verificación explícita: por defecto `none` (todo a revisión); `xml-structural-unsigned` solo para fixtures porque no valida firma ni consulta la DIAN. Sin migración nueva. Suite local con PostgreSQL y RabbitMQ reales: 129 passed, 0 skipped.
 
 **Actualización PR-05a:** implementado en `feature/pr-05-durable-checkpoints`; suite completa local con PostgreSQL 16 y RabbitMQ reales: 103 passed, 0 skipped. Pendiente: CI del SHA final y merge.
 

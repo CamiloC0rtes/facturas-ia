@@ -48,10 +48,11 @@ conservative policy; tune and bound it in the resilience phase.
 
 GET /v2/facturas/{job_id}/resultado returns 409 until terminal and 404 if
 not visible to the configured tenant. The terminal envelope includes status,
-result and error_code. The worker deliberately converts automatic decisions
-to review and removes candidate drafts: canonical fiscal identity, currency
-and verification are still missing from extraction. No automatic durable
-drafts or actual charges. The old endpoint remains unchanged.
+result and error_code. Since PR-05b (docs/fiscal-finalization.md) the worker
+finalizes in one fenced transaction; with the default verification policy
+(`none`) every automatic decision still goes to review and no draft is
+created. Durable drafts require an explicitly enabled verifier and a complete
+DIAN XML; no actual charges. The old endpoint remains unchanged.
 
 Defaults: one active job per worker process, prefetch 1, lease 90 seconds,
 heartbeat 20 seconds, processing deadline 180 seconds, reconciler every

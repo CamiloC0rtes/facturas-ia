@@ -47,7 +47,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev,postgres]"
-      - run: pytest -q tests/test_postgres.py tests/test_api_durable.py tests/test_checkpoints.py
+      - run: pytest -q tests/test_postgres.py tests/test_api_durable.py tests/test_checkpoints.py tests/test_finalization.py
 
   delivery:
     runs-on: ubuntu-latest
