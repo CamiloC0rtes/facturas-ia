@@ -59,8 +59,10 @@ async def main():
     from .runtime import shutdown_event
 
     stop = shutdown_event()
+    from .db import connection_kwargs
     async with AsyncConnectionPool(os.environ["FACTURAS_DATABASE_URL"], min_size=1,
-                                   max_size=2, timeout=5, open=False) as pool:
+                                   max_size=2, timeout=5, kwargs=connection_kwargs(),
+                                   open=False) as pool:
         await pool.wait(timeout=10)
         connection = await aio_pika.connect_robust(os.environ["FACTURAS_AMQP_URL"], timeout=10)
         async with connection:

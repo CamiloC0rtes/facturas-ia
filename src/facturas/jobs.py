@@ -270,13 +270,16 @@ class JobRepository:
                     await _release(conn, tenant_id, job_id, attempts, status, code)
                 return len(rows)
 
-    async def reconcile_pending(self, limit=100, grace_seconds=120):
+    async def reconcile_pending(self, limit=100, grace_seconds=120, max_interval_seconds=3600):
         """Re-notify pending jobs whose last confirmed event is old.
 
         Covers lost/dead-lettered notifications. Row lock serializes reconcilers;
         a new unpublished event prevents repeated notifications during outages.
+        The quiet period doubles with every notification the job already got
+        (grace, 2x, 4x ... up to max_interval_seconds), so a large backlog that
+        is merely slow is not flooded with duplicate messages.
         """
-        if min(limit, grace_seconds) < 1:
+        if min(limit, grace_seconds, max_interval_seconds) < 1:
             raise ValueError("positive reconciliation limits required")
         async with self.pool.connection() as conn:
             async with conn.transaction():
@@ -289,9 +292,13 @@ class JobRepository:
                         SELECT 1 FROM outbox_events e
                         WHERE e.tenant_id=j.tenant_id AND e.job_id=j.job_id
                           AND (e.published_at IS NULL OR
-                               e.published_at > clock_timestamp()-%s*interval '1 second'))
+                               e.published_at > clock_timestamp() - least(%s, %s * power(2,
+                                   greatest((SELECT count(*) FROM outbox_events c
+                                             WHERE c.tenant_id=j.tenant_id
+                                               AND c.job_id=j.job_id) - 1, 0)))
+                                   * interval '1 second'))
                     ORDER BY j.created_at LIMIT %s FOR UPDATE OF j SKIP LOCKED
-                """, (grace_seconds, grace_seconds, limit))
+                """, (grace_seconds, max_interval_seconds, grace_seconds, limit))
                 rows = await cur.fetchall()
                 for tenant, job_id in rows:
                     await conn.execute("""

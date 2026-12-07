@@ -207,6 +207,33 @@ async def consume(queue, worker, stop):
             await worker.handle(message)
 
 
+async def run_until_stopped(work, stop: asyncio.Event, grace: float):
+    """Run `work` until it ends; after `stop`, allow `grace` seconds to drain.
+
+    A message still being processed after the grace period is cancelled: it
+    stays unacknowledged (redelivered when the channel closes), its lease
+    expires and the reconciler resolves it with the checkpoint/ledger policy
+    (a request possibly sent to a provider becomes UNKNOWN, never retried
+    blindly). Native OCR already running in the pool cannot be interrupted;
+    the pool shutdown waits for it.
+    """
+    task = asyncio.ensure_future(work)
+    stopping = asyncio.ensure_future(stop.wait())
+    try:
+        await asyncio.wait({task, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        if not task.done():
+            done, _ = await asyncio.wait({task}, timeout=grace)
+            if not done:
+                logger.warning("shutdown grace (%ss) exceeded: cancelling active work", grace)
+                task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if not task.cancelled() and task.exception() is not None:
+            raise task.exception()
+    finally:
+        stopping.cancel()
+        await asyncio.gather(stopping, return_exceptions=True)
+
+
 async def main():
     import aio_pika
     from psycopg_pool import AsyncConnectionPool
@@ -221,6 +248,9 @@ async def main():
     from .extractores_async import extractor_llm_async
 
     stop = shutdown_event()
+    grace = float(os.getenv("FACTURAS_SHUTDOWN_GRACE_SECONDS", "30"))
+    if grace <= 0:
+        raise ValueError("FACTURAS_SHUTDOWN_GRACE_SECONDS must be positive")
     # Fiscal verification policy fails fast on unknown values. Default: none,
     # so every automatic decision still goes to review.
     verifier = verifier_from_env()
@@ -232,8 +262,10 @@ async def main():
     try:
         ocr = OCRPool(int(os.getenv("FACTURAS_OCR_WORKERS", "2")),
                       int(os.getenv("FACTURAS_OCR_THREADS", "1")))
+        from .db import connection_kwargs
         async with AsyncConnectionPool(os.environ["FACTURAS_DATABASE_URL"],
-                                       min_size=1, max_size=4, timeout=5, open=False) as pool:
+                                       min_size=1, max_size=4, timeout=5,
+                                       kwargs=connection_kwargs(), open=False) as pool:
             await pool.wait(timeout=10)
             repository = JobRepository(pool)
             connection = await aio_pika.connect_robust(os.environ["FACTURAS_AMQP_URL"], timeout=10)
@@ -246,7 +278,9 @@ async def main():
                     ledger = InferenceLedger(pool, PriceTable.from_env(), guard=ProviderGuard())
                     processor = PipelineProcessor(ocr, llm, CheckpointRepository(pool), ledger)
                     finalizer = Finalizer(pool, verifier)
-                    await consume(queue, Worker(repository, processor, finalizer=finalizer), stop)
+                    await run_until_stopped(
+                        consume(queue, Worker(repository, processor, finalizer=finalizer), stop),
+                        stop, grace)
                 finally:
                     stop.set()
                     await recovery

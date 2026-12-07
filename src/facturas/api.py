@@ -53,7 +53,40 @@ def raiz() -> RedirectResponse:
 
 @app.get("/health")
 async def health(request: Request) -> dict:
+    """Liveness: the process is up. Does not touch dependencies."""
     return {"ok": True, "extractor": request.app.state.pipeline.extractor.nombre}
+
+
+@app.get("/ready")
+async def ready(request: Request):
+    """Readiness: can this instance accept durable work right now?
+
+    503 when the durable API is enabled and PostgreSQL does not answer within
+    2 s, or the backlog is beyond the admission limits. Disabled durable API:
+    ready for the legacy endpoint only.
+    """
+    import asyncio
+    from fastapi.responses import JSONResponse
+    state = request.app.state
+    admission = getattr(state, "admission", None)
+    if admission is None:
+        return {"ready": True, "durable": False}
+    try:
+        async with asyncio.timeout(2):
+            async with state.durable_pool.connection() as conn:
+                cur = await conn.execute("""
+                    SELECT count(*), coalesce(extract(epoch FROM clock_timestamp()
+                               - min(created_at) FILTER (WHERE status='PENDING')), 0)
+                    FROM processing_jobs WHERE status IN ('PENDING','PROCESSING','RETRY_PENDING')
+                """)
+                backlog, oldest = await cur.fetchone()
+    except Exception:  # noqa: BLE001 - any dependency failure means not ready
+        return JSONResponse({"ready": False, "reason": "database"}, status_code=503)
+    limits = admission.limits
+    if limits is not None and (backlog >= limits.global_jobs or oldest > limits.max_age_seconds):
+        return JSONResponse({"ready": False, "reason": "saturated"}, status_code=503,
+                            headers={"Retry-After": "10"})
+    return {"ready": True, "durable": True}
 
 
 @app.post("/facturas", response_model=Resultado, response_model_exclude={"texto"})
