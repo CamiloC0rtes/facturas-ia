@@ -43,7 +43,7 @@ async def measure_active(n):
                                      base_url="http://test") as client:
             async def request(i):
                 try:
-                    response = await client.post("/facturas", files={"archivo": (f"{i}.pdf", f"synthetic-{i}".encode("ascii"))})
+                    response = await client.post("/facturas", files={"archivo": (f"{i}.pdf", f"%PDF-synthetic-{i}".encode("ascii"))})
                     codes[str(response.status_code)] += 1
                 except Exception as exc:
                     codes[type(exc).__name__] += 1

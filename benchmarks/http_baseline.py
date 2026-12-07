@@ -65,7 +65,7 @@ async def measure(url, pid, n, delay):
         async def request(i):
             await gate.wait()
             try:
-                response = await client.post("/facturas", files={"archivo": (f"{i}.pdf", f"synthetic-{n}-{origin}-{i}".encode("ascii"))})
+                response = await client.post("/facturas", files={"archivo": (f"{i}.pdf", f"%PDF-synthetic-{n}-{origin}-{i}".encode("ascii"))})
                 codes[str(response.status_code)] += 1
                 if response.status_code == 200:
                     successful.append(time.perf_counter() - origin)

@@ -15,7 +15,7 @@ def test_durable_api_disabled(monkeypatch):
     from facturas.api import app
     with TestClient(app) as client:
         response = client.post("/v2/facturas", headers={"Idempotency-Key": "key"},
-                               files={"archivo": ("f.pdf", b"fixture")})
+                               files={"archivo": ("f.pdf", b"%PDF-fixture")})
         assert response.status_code == 503
         assert client.get("/health").status_code == 200
 
@@ -38,7 +38,7 @@ def test_durable_api_contract(monkeypatch):
         monkeypatch.delenv(key, raising=False)
     from facturas.api import app
     headers = {"Authorization": f"Bearer {TOKEN}", "Idempotency-Key": "same"}
-    files = {"archivo": ("f.pdf", b"fixture")}
+    files = {"archivo": ("f.pdf", b"%PDF-fixture")}
     with TestClient(app) as client:
         assert client.post("/v2/facturas", headers={"Idempotency-Key": "same"},
                            files=files).status_code == 401
@@ -53,7 +53,7 @@ def test_durable_api_contract(monkeypatch):
         assert replay.json()["job_id"] == body["job_id"]
         assert replay.json()["replayed"] is True
         assert client.post("/v2/facturas", headers=headers,
-                           files={"archivo": ("f.pdf", b"different")}).status_code == 409
+                           files={"archivo": ("f.pdf", b"%PDF-other")}).status_code == 409
         assert client.post("/v2/facturas", headers=headers,
                            files={"archivo": ("f.pdf", b"x" * 17)}).status_code == 413
         assert client.post("/v2/facturas", headers=headers,

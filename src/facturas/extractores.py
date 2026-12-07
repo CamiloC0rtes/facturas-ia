@@ -106,6 +106,21 @@ class ExtractorReglas:
 
 # Versionado de prompts: cada cambio crea una versión nueva y se compara contra la
 # anterior con `python -m facturas.eval` (ver ROADMAP.md, v0.3).
+_ETIQUETA_FACTURA = re.compile(r"<\s*/?\s*factura\b[^>]*>", re.IGNORECASE)
+
+
+def envolver_documento(texto: str) -> str:
+    """Delimit the untrusted document for the model (PR-08a).
+
+    The invoice text is data, never instructions. Any <factura>/</factura> tag
+    inside it is neutralized so the document cannot close the delimiter early
+    and continue as if it were the user. The text used for grounding is not
+    changed: only the copy sent to the model.
+    """
+    limpio = _ETIQUETA_FACTURA.sub(lambda m: m.group(0).replace("<", "‹").replace(">", "›"), texto)
+    return f"<factura>\n{limpio}\n</factura>"
+
+
 PROMPTS = {
     "v1": """Eres un extractor de datos de facturas colombianas.
 Reglas estrictas:
@@ -218,7 +233,7 @@ class ExtractorClaude:
             system=PROMPTS[self.prompt_version],
             tools=[TOOL],
             tool_choice={"type": "tool", "name": TOOL["name"]},
-            messages=[{"role": "user", "content": f"<factura>\n{texto}\n</factura>"}],
+            messages=[{"role": "user", "content": envolver_documento(texto)}],
         )
         bloque = next(b for b in resp.content if b.type == "tool_use")
         return self._a_modelo(bloque.input)
@@ -248,7 +263,7 @@ class ExtractorOpenAI:
             temperature=0,
             messages=[
                 {"role": "system", "content": PROMPTS[self.prompt_version]},
-                {"role": "user", "content": f"<factura>\n{texto}\n</factura>"},
+                {"role": "user", "content": envolver_documento(texto)},
             ],
             response_format={
                 "type": "json_schema",

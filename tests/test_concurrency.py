@@ -58,13 +58,13 @@ def test_health_responsive_and_admission_bounded(monkeypatch):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app),
                                          base_url="http://test") as client:
                 tasks = [asyncio.create_task(client.post("/facturas", files={
-                    "archivo": (f"{i}.pdf", b"test")
+                    "archivo": (f"{i}.pdf", b"%PDF-test")
                 })) for i in range(2)]
                 try:
                     await asyncio.wait_for(entered.wait(), timeout=5)
                     response = await asyncio.wait_for(client.get("/health"), timeout=1)
                     assert response.status_code == 200
-                    excess = await client.post("/facturas", files={"archivo": ("extra.pdf", b"test")})
+                    excess = await client.post("/facturas", files={"archivo": ("extra.pdf", b"%PDF-test")})
                     assert excess.status_code == 503
                     assert excess.headers["Retry-After"] == "1"
                 finally:

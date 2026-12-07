@@ -16,6 +16,34 @@ from defusedxml import ElementTree as ET
 
 from .models import Campo, FacturaExtraida
 
+MAX_XML_BYTES = 5 * 1024 * 1024
+MAX_XML_DEPTH = 64
+
+
+class XMLInseguro(ValueError):
+    """XML rejected before or after parsing: too large, too deep, DTD/entities."""
+
+
+def parse_xml(xml: bytes):
+    """The only way untrusted XML is parsed (also embedded CDATA documents).
+
+    defusedxml with DTDs forbidden (no XXE, no entity expansion, no external
+    references), a size cap and a nesting-depth cap checked without recursion.
+    """
+    if len(xml) > MAX_XML_BYTES:
+        raise XMLInseguro("XML demasiado grande")
+    try:
+        raiz = ET.fromstring(xml, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    except Exception as exc:  # defusedxml (DTD/entities) and expat errors
+        raise XMLInseguro(type(exc).__name__) from exc
+    pila = [(raiz, 1)]
+    while pila:
+        nodo, nivel = pila.pop()
+        if nivel > MAX_XML_DEPTH:
+            raise XMLInseguro("XML demasiado profundo")
+        pila.extend((hijo, nivel + 1) for hijo in nodo)
+    return raiz
+
 NS = {
     "cac": "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2",
     "cbc": "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2",
@@ -25,13 +53,13 @@ IVA = "01"  # código DIAN del tributo IVA
 
 
 def _invoice(xml: bytes):
-    raiz = ET.fromstring(xml)
+    raiz = parse_xml(xml)
     if raiz.tag == f"{{{INVOICE_NS}}}Invoice":
         return raiz
     # AttachedDocument: la Invoice va como texto (CDATA) dentro de un Description
     for desc in raiz.iterfind(".//cac:Attachment/cac:ExternalReference/cbc:Description", NS):
         if desc.text and "<Invoice" in desc.text:
-            return ET.fromstring(desc.text.strip().encode("utf-8"))
+            return parse_xml(desc.text.strip().encode("utf-8"))
     raise ValueError("El XML no contiene una Invoice UBL")
 
 
@@ -108,14 +136,14 @@ def respuesta_dian(*xmls: bytes) -> str | None:
     """
     for xml in xmls:
         try:
-            raiz = ET.fromstring(xml)
+            raiz = parse_xml(xml)
         except Exception:  # noqa: BLE001 - un archivo que no es XML simplemente se ignora
             continue
         candidatos = [raiz] if raiz.tag == f"{{{APP_RESPONSE_NS}}}ApplicationResponse" else []
         for desc in raiz.iterfind(".//cbc:Description", NS):
             if desc.text and "<ApplicationResponse" in desc.text:
                 try:
-                    candidatos.append(ET.fromstring(desc.text.strip().encode("utf-8")))
+                    candidatos.append(parse_xml(desc.text.strip().encode("utf-8")))
                 except Exception:  # noqa: BLE001
                     continue
         for ar in candidatos:

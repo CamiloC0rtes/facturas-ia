@@ -90,13 +90,13 @@ def test_api_maps_backpressure_and_readiness(dsn, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     from facturas.api import app
     auth = {"Authorization": f"Bearer {TOKEN}"}
-    files = {"archivo": ("f.pdf", b"fixture")}
+    files = {"archivo": ("f.pdf", b"%PDF-fixture")}
     with TestClient(app) as client:
         assert client.get("/ready").json() == {"ready": True, "durable": True}
         first = client.post("/v2/facturas", headers={**auth, "Idempotency-Key": "1"}, files=files)
         assert first.status_code == 202
         refused = client.post("/v2/facturas", headers={**auth, "Idempotency-Key": "2"},
-                              files={"archivo": ("f.pdf", b"other")})
+                              files={"archivo": ("f.pdf", b"%PDF-other")})
         assert refused.status_code == 429 and refused.headers["Retry-After"] == "30"
         again = client.post("/v2/facturas", headers={**auth, "Idempotency-Key": "1"}, files=files)
         assert again.status_code == 202 and again.json()["replayed"] is True

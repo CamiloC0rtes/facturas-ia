@@ -16,7 +16,7 @@ from .dian_xml import VALIDADO, cufe, leer_factura_xml, respuesta_dian
 from .models import FacturaExtraida, Hallazgo, Resultado, Severidad
 from .paquete import PaqueteInvalido, leer_zip
 from .pipeline import Pipeline, cruzar_cufe
-from .texto import PDFProtegido
+from .texto import PDFInvalido, PDFProtegido
 from .validacion import verificar_grounding, verificar_reglas
 
 
@@ -78,7 +78,10 @@ class AsyncPipeline:
                 return await self._por_xml(FacturaExtraida.model_validate(factura), codigo, identificador, pdf, nombre, sha)
         if pdf is None:
             return self.pipeline._rechazo(nombre, sha, "sin_pdf", "no hay PDF ni XML de factura")
-        return await self._por_pdf(pdf, nombre, sha)
+        try:
+            return await self._por_pdf(pdf, nombre, sha)
+        except PDFInvalido as exc:
+            return self.pipeline._rechazo(nombre, sha, "pdf_invalido", f"{exc}: enviar un PDF válido")
 
     async def _por_xml(self, factura, codigo, identificador, pdf, nombre, sha):
         pipe = self.pipeline
@@ -96,6 +99,9 @@ class AsyncPipeline:
             except PDFProtegido:
                 hallazgos.append(Hallazgo(regla="pdf_protegido", severidad=Severidad.ADVERTENCIA,
                                           mensaje="PDF con clave: se usó solo el XML"))
+            except PDFInvalido as exc:
+                hallazgos.append(Hallazgo(regla="pdf_invalido", severidad=Severidad.ADVERTENCIA,
+                                          mensaje=f"{exc}: se usó solo el XML"))
             if texto is not None:
                 hallazgos += cruzar_cufe(identificador, texto)
         base = dict(archivo=nombre, sha256=sha, metodo_texto="xml", fuente="xml_dian",

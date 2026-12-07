@@ -13,7 +13,7 @@ from typing import Protocol
 
 from .extractores import (
     ADENDA_VISION, PROMPTS, PROMPT_VERSION, SCHEMA_ESTRICTO, TOOL,
-    _b64, a_modelo,
+    _b64, a_modelo, envolver_documento,
 )
 from .models import FacturaExtraida
 
@@ -70,7 +70,7 @@ class ExtractorOpenAIAsync:
 
     @staticmethod
     def contenido_texto(texto):
-        return f"<factura>\n{texto}\n</factura>"
+        return envolver_documento(texto)
 
     async def extraer(self, texto):
         return await self._inferir(self.contenido_texto(texto))
@@ -123,7 +123,7 @@ class ExtractorClaudeAsync:
 
     @staticmethod
     def contenido_texto(texto):
-        return f"<factura>\n{texto}\n</factura>"
+        return envolver_documento(texto)
 
     async def extraer(self, texto):
         return await self._inferir(self.contenido_texto(texto))

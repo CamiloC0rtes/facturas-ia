@@ -15,6 +15,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi import Depends
 
 from .admission import AdmissionLimits, AdmissionRepository, Backpressure, IdempotencyConflict
+from .http_limits import tipo_real
 
 router = APIRouter(prefix="/v2", tags=["durable"])
 bearer = HTTPBearer(auto_error=False)
@@ -90,6 +91,9 @@ async def admit(request: Request, response: Response, archivo: UploadFile = File
             raise HTTPException(400, "Empty document")
         if len(payload) > state.durable_limit:
             raise HTTPException(413, "Document too large")
+        if tipo_real(payload) != media:
+            # Decided by content, never by the client's file name alone.
+            raise HTTPException(415, "Content does not match the document type")
         from psycopg import Error
         from psycopg_pool import PoolTimeout
         try:
