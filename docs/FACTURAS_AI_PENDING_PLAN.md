@@ -2,11 +2,11 @@
 
 **Fecha de corte:** 5 de diciembre de 2026  
 **Repositorio:** [CamiloC0rtes/facturas-ia](https://github.com/CamiloC0rtes/facturas-ia)  
-**Base verificada:** `main` en `27a3c0eac82a140387da921ae90d29837d6d1048`  
-**Avance por entregas:** 4/11 integradas (36,36 %). No equivale a porcentaje de esfuerzo ni a preparación productiva.  
-**Próximo paso:** fusionar en orden #5 → #6 → #7 (apilados; la fusión requiere al dueño del repo); luego PR-07, resiliencia y cuotas.
+**Base verificada:** `main` en `ee6523199414a3a5df134cc3bc7ba820266d8c9f` (7 dic 2026, tras fusionar #5, #6 y #7)  
+**Avance por entregas:** 6/11 integradas (PR-05 se entregó en dos partes, 05a y 05b). No equivale a porcentaje de esfuerzo ni a preparación productiva.  
+**Próximo paso:** PR-07, resiliencia, cuotas y backpressure.
 
-Este documento es el handoff operativo actualizado. Complementa el plan original `docs/FACTURAS_AI_IMPLEMENTATION_PLAN.md`. La numeración del plan original difiere de la ejecución real porque admisión/outbox se incorporaron en PR-03 y RabbitMQ/API de resultados en PR-04. Para las entregas futuras prevalece la numeración de este documento. No repetir PR-01 a PR-04.
+Este documento es el handoff operativo actualizado. Complementa el plan original `docs/FACTURAS_AI_IMPLEMENTATION_PLAN.md`. La numeración del plan original difiere de la ejecución real porque admisión/outbox se incorporaron en PR-03 y RabbitMQ/API de resultados en PR-04. Para las entregas futuras prevalece la numeración de este documento. No repetir PR-01 a PR-06.
 
 ## 1. Estado comprobado y evidencia
 
@@ -16,16 +16,18 @@ Este documento es el handoff operativo actualizado. Complementa el plan original
 | [#2](https://github.com/CamiloC0rtes/facturas-ia/pull/2) | Pipeline async, clientes async y pool OCR | Integrado |
 | [#3](https://github.com/CamiloC0rtes/facturas-ia/pull/3) | PostgreSQL, admisión durable, identidad fiscal y outbox | Integrado |
 | [#4](https://github.com/CamiloC0rtes/facturas-ia/pull/4) | RabbitMQ, relay, worker, fencing y consulta de resultados | Integrado |
-| PR-05a | Checkpoints, intención LLM, reintento seguro y presupuesto | En revisión (draft) |
-| PR-05b | Finalización transaccional e identidad verificada | En revisión (draft, sobre PR-05a) |
-| PR-06 | Ledger de inferencias y control de ambigüedad | En revisión (draft, sobre PR-05b) |
+| [#5](https://github.com/CamiloC0rtes/facturas-ia/pull/5) | PR-05a: checkpoints, intención LLM, reintento seguro y presupuesto | Integrado |
+| [#6](https://github.com/CamiloC0rtes/facturas-ia/pull/6) | PR-05b: finalización transaccional e identidad verificada | Integrado |
+| [#7](https://github.com/CamiloC0rtes/facturas-ia/pull/7) | PR-06: ledger de inferencias y control de ambigüedad | Integrado |
 | PR-07 | Resiliencia, límites, cuotas y retries | Pendiente |
 | PR-08 | Seguridad, privacidad y calidad fiscal | Pendiente |
 | PR-09 | Observabilidad y operación | Pendiente |
 | PR-10 | Carga, fallos reales y validación final | Pendiente |
 | PR-11 | Despliegue gradual, rollback y recuperación | Pendiente |
 
-No había PR abiertos al verificar el corte. CI final del PR-04: [#111](https://github.com/CamiloC0rtes/facturas-ia/actions/runs/47558528010), [#112](https://github.com/CamiloC0rtes/facturas-ia/actions/runs/47558534141) y [benchmark #15](https://github.com/CamiloC0rtes/facturas-ia/actions/runs/47558534152), todos exitosos. Suite tradicional: 89 passed, 5 skipped; PostgreSQL: 6 passed; delivery: 6 passed. Son 94 pruebas distintas ejecutadas exitosamente, con solapamiento entre suites.
+**Corte 7 dic 2026:** #5, #6 y #7 fusionados con merge commit; sin PR abiertos. CI de `main` en `ee65231`: [run 47720907897](https://github.com/CamiloC0rtes/facturas-ia/actions/runs/47720907897), exitoso (test, postgres, delivery). CI de cada rama antes de fusionar: test, postgres, delivery y benchmark offline exitosos. Suite local con PostgreSQL 16 y RabbitMQ 4 reales: 141 passed, 0 skipped. No repetir PR-01 a PR-06.
+
+Corte anterior (5 dic 2026): no había PR abiertos al verificar el corte. CI final del PR-04: [#111](https://github.com/CamiloC0rtes/facturas-ia/actions/runs/47558528010), [#112](https://github.com/CamiloC0rtes/facturas-ia/actions/runs/47558534141) y [benchmark #15](https://github.com/CamiloC0rtes/facturas-ia/actions/runs/47558534152), todos exitosos. Suite tradicional: 89 passed, 5 skipped; PostgreSQL: 6 passed; delivery: 6 passed. Son 94 pruebas distintas ejecutadas exitosamente, con solapamiento entre suites.
 
 ### Evidencia de rendimiento anterior
 
@@ -226,12 +228,12 @@ Implementado en `feature/pr-06-inference-ledger` (ver `docs/inference-ledger.md`
 | ZIP multifatura, alcance de unicidad y moneda | Confirmar reglas de negocio; no suponer soporte |
 | SLO, volumen, RPO/RTO y entorno | Medir y aprobar antes de producción |
 
-## 10. Instrucciones de continuación para Codex/ChatGPT
+## 10. Instrucciones de continuación para el agente que siga
 
 ```text
 Lee docs/FACTURAS_AI_PENDING_PLAN.md y los archivos reales de main.
-Verifica HEAD, git status, PR abiertos y CI. PR-01 a PR-04 ya fueron
-integrados: no los reimplementes. Comienza por PR-05.
+Verifica HEAD, git status, PR abiertos y CI. PR-01 a PR-06 ya fueron
+integrados: no los reimplementes. Comienza por PR-07.
 Respeta cambios locales; no hagas reset, force push ni borres datos.
 Crea una rama por fase, migraciones nuevas, tests y documentación.
 Implementa en orden de dependencias. Si CI está corriendo y es seguro,
@@ -264,4 +266,4 @@ Actualiza este MD al cerrar cada PR y agrega evidencia de CI/merge.
 
 **Actualización PR-05a:** implementado en `feature/pr-05-durable-checkpoints`; suite completa local con PostgreSQL 16 y RabbitMQ reales: 103 passed, 0 skipped. Pendiente: CI del SHA final y merge.
 
-**Estado al guardar este documento:** PR-05 aún no iniciado. Solo PR-01 a PR-04 están integrados. El sistema durable admite y procesa trabajos en modo conservador; no está autorizado para producción pública, inferencias pagadas ni cobros reales.
+**Estado al guardar este documento (7 dic 2026):** PR-01 a PR-06 integrados. El sistema durable reanuda desde checkpoints, registra cada inferencia en el ledger y puede terminar en `COMPLETED` con borrador único solo si se activa explícitamente la verificación estructural sin firma (solo fixtures). No está autorizado para producción pública, inferencias pagadas con datos reales ni cobros reales.
