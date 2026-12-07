@@ -4,7 +4,7 @@
 **Repositorio:** [CamiloC0rtes/facturas-ia](https://github.com/CamiloC0rtes/facturas-ia)  
 **Base verificada:** `main` en `ee6523199414a3a5df134cc3bc7ba820266d8c9f` (7 dic 2026, tras fusionar #5, #6 y #7)  
 **Avance por entregas:** 6/11 integradas (PR-05 se entregó en dos partes, 05a y 05b). No equivale a porcentaje de esfuerzo ni a preparación productiva.  
-**Próximo paso:** fusionar PR-07a (#9) y luego PR-07b (apilado); después PR-08, seguridad, privacidad y calidad fiscal.
+**Próximo paso:** fusionar #9 → #10 → PR-08a (apilados); luego PR-08b (identidad, acceso y revisión humana) y PR-08c (autenticidad fiscal y datos).
 
 Este documento es el handoff operativo actualizado. Complementa el plan original `docs/FACTURAS_AI_IMPLEMENTATION_PLAN.md`. La numeración del plan original difiere de la ejecución real porque admisión/outbox se incorporaron en PR-03 y RabbitMQ/API de resultados en PR-04. Para las entregas futuras prevalece la numeración de este documento. No repetir PR-01 a PR-06.
 
@@ -21,7 +21,9 @@ Este documento es el handoff operativo actualizado. Complementa el plan original
 | [#7](https://github.com/CamiloC0rtes/facturas-ia/pull/7) | PR-06: ledger de inferencias y control de ambigüedad | Integrado |
 | PR-07a | Límites RPM/TPM/concurrencia, circuit breaker, Retry-After, presupuesto de tiempo | En revisión (draft) |
 | PR-07b | Backpressure de admisión, reconciliador, DLQ, timeouts DB, apagado | En revisión (draft, sobre PR-07a) |
-| PR-08 | Seguridad, privacidad y calidad fiscal | Pendiente |
+| PR-08a | Entradas hostiles: HTTP, ZIP, XML, PDF/OCR, prompt injection | En revisión (draft, sobre PR-07b) |
+| PR-08b | Autenticación por tenant, RLS, revisión humana auditada, v1 restringida | Pendiente |
+| PR-08c | Firma XAdES y respuesta DIAN, retención, BYTEA vs S3, evaluación por campo | Pendiente |
 | PR-09 | Observabilidad y operación | Pendiente |
 | PR-10 | Carga, fallos reales y validación final | Pendiente |
 | PR-11 | Despliegue gradual, rollback y recuperación | Pendiente |
@@ -145,10 +147,12 @@ Dividido en **PR-07a** (`feature/pr-07a-provider-protection`, ver `docs/provider
 
 **Rama:** `feature/pr-08-security-quality`.
 
+Dividido en **PR-08a** (`feature/pr-08a-input-hardening`, ver `docs/input-hardening.md`: entradas hostiles), **PR-08b** (identidad, acceso, revisión humana) y **PR-08c** (autenticidad fiscal, retención, almacenamiento, evaluación). Decisión de PR-08a: ZIP con más de una factura se rechaza (no se elige una); el texto del prompt no cambió (una versión con cláusula anti-inyección debe medirse antes en la evaluación).
+
 - [ ] Autenticación de producción y autorización por tenant (identidad del token, no headers arbitrarios); mínimo privilegio de DB/broker, TLS, secretos fuera del repo, rotación. Considerar RLS y probar aislamiento también de artefactos e inferencias. Restringir o desactivar v1 en exposición pública.
-- [ ] Limitar cuerpo HTTP ANTES de parsear multipart, por bytes reales/chunks y Content-Length cuando válido; limitar concurrencia de recepción, tamaño y tipo real de archivo.
-- [ ] PDF/OCR: máximos de páginas, resolución, memoria, tiempo y subprocesos; PDF inválido/protegido; ZIP: tamaño expandido acumulado, ratio, cantidad, niveles, rutas, symlinks y política multifatura. XML: defusedxml, profundidad y tamaño; no XXE.
-- [ ] Tratar contenido de factura y evidencia como datos no confiables. Prompt injection no autoriza cambios de reglas, herramientas, salida de datos ni cobros. Esquema estricto y grounding/validación determinista.
+- [x] Limitar cuerpo HTTP ANTES de parsear multipart, por bytes reales/chunks y Content-Length cuando válido; limitar concurrencia de recepción, tamaño y tipo real de archivo.
+- [x] PDF/OCR: máximos de páginas, resolución, memoria, tiempo y subprocesos; PDF inválido/protegido; ZIP: tamaño expandido acumulado, ratio, cantidad, niveles, rutas, symlinks y política multifatura. XML: defusedxml, profundidad y tamaño; no XXE.
+- [x] Tratar contenido de factura y evidencia como datos no confiables. Prompt injection no autoriza cambios de reglas, herramientas, salida de datos ni cobros. Esquema estricto y grounding/validación determinista.
 - [ ] Validar firma electrónica y correspondencia de respuesta DIAN con factura, CUFE, emisor, tipo/prefijo/consecutivo, moneda y discrepancias PDF/XML; definir política de identidad y alcance tenant con negocio. Formato CUFE correcto no equivale a autenticidad.
 - [ ] Validar importes con Decimal, moneda y redondeo explícitos, subtotal, descuentos, impuestos y cargos. No inventar campos críticos ni asumir COP/prefijo vacío. Borrador únicamente para identidad y monto verificados; nunca cargo real.
 - [ ] Flujo de revisión humana autenticado, auditado, con revalidación y unicidad; no sobrescribir silenciosamente un borrador existente.

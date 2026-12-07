@@ -8,6 +8,7 @@ from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import RedirectResponse
 
 from .api_durable import durable_resources, router as durable_router
+from .http_limits import MULTIPART_OVERHEAD, UploadLimitMiddleware, tipo_real
 from .extractores import ExtractorReglas
 from .extractores_async import extractor_llm_async
 from .models import Resultado
@@ -22,8 +23,15 @@ async def lifespan(app: FastAPI):
     threads = int(os.getenv("FACTURAS_OCR_THREADS", "1"))
     llm_limit = int(os.getenv("FACTURAS_LLM_CONCURRENCY", "10"))
     max_inflight = int(os.getenv("FACTURAS_MAX_INFLIGHT", "128"))
-    if min(workers, threads, llm_limit, max_inflight) < 1:
+    upload_limit = int(os.getenv("FACTURAS_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
+    max_receiving = int(os.getenv("FACTURAS_MAX_CONCURRENT_UPLOADS", "16"))
+    if min(workers, threads, llm_limit, max_inflight, upload_limit, max_receiving) < 1:
         raise ValueError("Concurrency limits must be positive")
+    # Enforced by UploadLimitMiddleware before multipart parsing.
+    app.state.body_limit = upload_limit + MULTIPART_OVERHEAD
+    app.state.max_receiving = max_receiving
+    app.state.receiving = 0
+    app.state.upload_limit = upload_limit
     llm = extractor_llm_async(os.getenv("FACTURAS_LLM"))
     try:
         pool = OCRPool(workers, threads)
@@ -44,6 +52,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="facturas-ia", version="0.6.0", lifespan=lifespan)
 app.include_router(durable_router)
+app.add_middleware(UploadLimitMiddleware)
 
 
 @app.get("/", include_in_schema=False)
@@ -99,7 +108,11 @@ async def subir_factura(request: Request, archivo: UploadFile = File(...)) -> Re
         raise HTTPException(503, "Capacidad de procesamiento agotada", headers={"Retry-After": "1"})
     state.inflight += 1
     try:
-        datos = await archivo.read()
+        datos = await archivo.read(state.upload_limit + 1)
+        if len(datos) > state.upload_limit:
+            raise HTTPException(413, "Archivo demasiado grande")
+        if tipo_real(datos) != nombre.rsplit(".", 1)[-1]:
+            raise HTTPException(415, "El contenido no corresponde a la extensión")
         if nombre.endswith(".zip"):
             return await state.pipeline.procesar_zip(datos, archivo.filename)
         if nombre.endswith(".xml"):

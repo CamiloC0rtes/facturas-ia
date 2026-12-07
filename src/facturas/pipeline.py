@@ -19,7 +19,7 @@ from .dian_xml import VALIDADO, cufe, leer_factura_xml, respuesta_dian
 from .extractores import Extractor, ExtractorReglas
 from .models import Cobro, Decision, FacturaExtraida, Hallazgo, Resultado, Severidad
 from .paquete import PaqueteInvalido, leer_zip
-from .texto import PDFProtegido, TextoDocumento, extraer_texto, imagenes_pdf, ocr_alternativo
+from .texto import PDFInvalido, PDFProtegido, TextoDocumento, extraer_texto, imagenes_pdf, ocr_alternativo
 from .validacion import (
     comparar,
     verificar_fechas,
@@ -88,7 +88,10 @@ class Pipeline:
                     return self._rechazo(nombre, sha, "xml_invalido", "el XML no es una factura UBL legible")
         if pdf is None:
             return self._rechazo(nombre, sha, "sin_pdf", "no hay PDF ni XML de factura")
-        return self._por_pdf(pdf, nombre, sha)
+        try:
+            return self._por_pdf(pdf, nombre, sha)
+        except PDFInvalido as e:
+            return self._rechazo(nombre, sha, "pdf_invalido", f"{e}: enviar un PDF válido")
 
     def _rechazo(self, nombre: str, sha: str, regla: str, mensaje: str) -> Resultado:
         return Resultado(archivo=nombre, sha256=sha, metodo_texto="-", extractor=self.extractor.nombre,
@@ -132,6 +135,9 @@ class Pipeline:
             except PDFProtegido:
                 hallazgos.append(Hallazgo(regla="pdf_protegido", severidad=Severidad.ADVERTENCIA,
                                           mensaje="PDF con clave: se usó solo el XML"))
+            except PDFInvalido as e:
+                hallazgos.append(Hallazgo(regla="pdf_invalido", severidad=Severidad.ADVERTENCIA,
+                                          mensaje=f"{e}: se usó solo el XML"))
             if texto is not None:
                 hallazgos += cruzar_cufe(cufe(xml), texto)
 

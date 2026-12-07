@@ -25,9 +25,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
-from defusedxml import ElementTree as ET
-
-from .dian_xml import APP_RESPONSE_NS, NS, VALIDADO, _invoice
+from .dian_xml import APP_RESPONSE_NS, NS, VALIDADO, _invoice, parse_xml
 from .invoice_repository import DraftData, FiscalIdentity
 
 STS = "dian:gov:co:facturaelectronica:Structures-2-1"
@@ -72,14 +70,14 @@ def _application_responses(*xmls):
     found = []
     for xml in xmls:
         try:
-            root = ET.fromstring(xml)
+            root = parse_xml(xml)
         except Exception:  # noqa: BLE001 - non-XML attachments are ignored
             continue
         candidates = [root] if root.tag == f"{{{APP_RESPONSE_NS}}}ApplicationResponse" else []
         for desc in root.iterfind(".//cbc:Description", NS):
             if desc.text and "<ApplicationResponse" in desc.text:
                 try:
-                    candidates.append(ET.fromstring(desc.text.strip().encode("utf-8")))
+                    candidates.append(parse_xml(desc.text.strip().encode("utf-8")))
                 except Exception:  # noqa: BLE001
                     continue
         for response in candidates:
