@@ -2,6 +2,10 @@
 
 This is not durable idempotency: the database phase will replace in-memory state.
 Only the event loop owns the shared Pipeline's closing and deduplication state.
+
+Optional `stages` (see checkpoints.DurableStages) persists text and extraction
+outputs and records intent before external inference. Without it, behaviour is
+unchanged for the legacy API, CLI, Streamlit and benchmarks.
 """
 from __future__ import annotations
 
@@ -17,11 +21,12 @@ from .validacion import verificar_grounding, verificar_reglas
 
 
 class AsyncPipeline:
-    def __init__(self, pipeline: Pipeline, ocr, *, llm_concurrency: int = 10):
+    def __init__(self, pipeline: Pipeline, ocr, *, llm_concurrency: int = 10, stages=None):
         if llm_concurrency < 1:
             raise ValueError("llm_concurrency must be positive")
         self.pipeline = pipeline
         self.ocr = ocr
+        self.stages = stages
         self._llm = asyncio.Semaphore(llm_concurrency)
         self._inflight: dict[str, asyncio.Event] = {}
 
@@ -87,7 +92,7 @@ class AsyncPipeline:
         texto = None
         if pdf is not None:
             try:
-                texto = (await self.ocr.extraer_texto(pdf)).texto
+                texto = (await self._texto(pdf)).texto
             except PDFProtegido:
                 hallazgos.append(Hallazgo(regla="pdf_protegido", severidad=Severidad.ADVERTENCIA,
                                           mensaje="PDF con clave: se usó solo el XML"))
@@ -100,24 +105,13 @@ class AsyncPipeline:
     async def _por_pdf(self, pdf, nombre, sha):
         pipe = self.pipeline
         try:
-            doc = await self.ocr.extraer_texto(pdf)
+            doc = await self._texto(pdf)
         except PDFProtegido as exc:
             return pipe._rechazo(nombre, sha, "pdf_protegido", f"{exc}: enviar el ZIP con el XML o el PDF sin clave")
         preparado = pipe._preparar_desde_texto(pdf, nombre, sha, doc)
         if isinstance(preparado, Resultado):
             return preparado
-        if preparado.usar_vision:
-            images = await self.ocr.imagenes_pdf(pdf)
-            async with self._llm:
-                factura = await pipe.vision.extraer_imagenes(images)
-        else:
-            # Rules are synchronous and local; provider adapters are asynchronous.
-            from .extractores import ExtractorReglas
-            if isinstance(pipe.extractor, ExtractorReglas):
-                factura = pipe.extractor.extraer(doc.texto)
-            else:
-                async with self._llm:
-                    factura = await pipe.extractor.extraer(doc.texto)
+        factura = await self._extraer(preparado)
         hallazgos = verificar_grounding(factura, doc.texto)
         if preparado.usar_vision and any(h.regla == "evidencia_inexistente" for h in hallazgos):
             alternate = await self.ocr.ocr_alternativo(pdf)
@@ -125,6 +119,42 @@ class AsyncPipeline:
         hallazgos = pipe._validar_restante(preparado, factura, hallazgos)
         # No await between check, draft creation and commit to the local set.
         return pipe._cerrar(preparado.base, factura, hallazgos)
+
+    async def _texto(self, pdf):
+        if self.stages is None:
+            return await self.ocr.extraer_texto(pdf)
+        return await self.stages.texto(pdf, lambda: self.ocr.extraer_texto(pdf))
+
+    async def _extraer(self, preparado):
+        pipe = self.pipeline
+        pdf, doc = preparado.pdf, preparado.doc
+        from .extractores import ExtractorReglas
+        if preparado.usar_vision:
+            extractor, mode, external = pipe.vision, "vision", True
+
+            async def compute():
+                # Rendering happens only on a cache miss.
+                images = await self.ocr.imagenes_pdf(pdf)
+                async with self._llm:
+                    return await pipe.vision.extraer_imagenes(images)
+        else:
+            extractor, mode = pipe.extractor, "texto"
+            # Rules are synchronous and local; provider adapters are asynchronous.
+            external = not isinstance(extractor, ExtractorReglas)
+
+            async def compute():
+                if not external:
+                    return extractor.extraer(doc.texto)
+                async with self._llm:
+                    return await extractor.extraer(doc.texto)
+        if self.stages is None:
+            return await compute()
+        from .checkpoints import TEXT_ALGORITHM, sha256_hex
+        # Vision depends on the PDF bytes; text extraction on the text it reads.
+        input_hash = (sha256_hex(pdf, TEXT_ALGORITHM.encode()) if mode == "vision"
+                      else sha256_hex(doc.texto.encode("utf-8")))
+        return await self.stages.factura(extractor=extractor, mode=mode, input_hash=input_hash,
+                                         external=external, compute=compute)
 
 
 from defusedxml.common import DefusedXmlException

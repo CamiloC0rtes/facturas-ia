@@ -32,6 +32,8 @@ class Worker:
         self.lease_seconds = lease_seconds
         self.heartbeat_seconds = heartbeat_seconds
         self.deadline_seconds = deadline_seconds
+        # Only processors that persist intent before external calls are retryable.
+        self.checkpointed = bool(getattr(processor, "durable_checkpoints", False))
 
     async def _heartbeat(self, job):
         while True:
@@ -64,7 +66,8 @@ class Worker:
             await message.reject(requeue=False)
             return
         try:
-            job = await self.repository.claim(tenant, job_id, lease_seconds=self.lease_seconds)
+            job = await self.repository.claim(tenant, job_id, lease_seconds=self.lease_seconds,
+                                              checkpointed=self.checkpointed)
             if job is None:
                 status = await self.repository.disposition(tenant, job_id)
                 if status is None:
@@ -81,9 +84,17 @@ class Worker:
                 await message.reject(requeue=False)
                 return
             except Exception as exc:
-                logger.warning("job processing uncertain: %s", type(exc).__name__)
-                await self.repository.complete(job, "REVIEW_REQUIRED", None,
-                                               "PROCESSING_UNCERTAIN")
+                if self.checkpointed:
+                    # Intent markers are durable before every external call, so the
+                    # database decides: retry with backoff only if nothing is
+                    # unanswered and budget remains; otherwise review.
+                    status = await self.repository.release_after_failure(
+                        job, "LOCAL_STAGE_FAILED")
+                    logger.warning("job attempt failed (%s): %s", type(exc).__name__, status)
+                else:
+                    logger.warning("job processing uncertain: %s", type(exc).__name__)
+                    await self.repository.complete(job, "REVIEW_REQUIRED", None,
+                                                   "PROCESSING_UNCERTAIN")
             else:
                 # Until fiscal identity and currency are independently verified,
                 # never expose an automatic draft in the durable path.
@@ -97,7 +108,7 @@ class Worker:
                 status = "FAILED" if result.decision == Decision.RECHAZADO else "REVIEW_REQUIRED"
                 await self.repository.complete(job, status,
                                                result.model_dump(mode="json", exclude={"texto"}))
-            # All successful processing paths commit before acknowledging.
+            # All processing paths commit (terminal or delayed retry) before acknowledging.
             await message.ack()
         except asyncio.CancelledError:
             # Channel close redelivers unacknowledged messages; lease remains durable.
@@ -110,19 +121,27 @@ class Worker:
 
 
 class PipelineProcessor:
-    def __init__(self, ocr, extractor=None):
+    def __init__(self, ocr, extractor=None, checkpoints=None):
         self.ocr = ocr
         self.extractor = extractor
+        # CheckpointRepository: resume from persisted stages and record intent
+        # before external inference. None keeps the PR-04 behaviour.
+        self.checkpoints = checkpoints
+        self.durable_checkpoints = checkpoints is not None
 
     async def __call__(self, job):
         from .extractores import ExtractorReglas
         from .pipeline import Pipeline
         from .pipeline_async import AsyncPipeline
 
+        stages = None
+        if self.checkpoints is not None:
+            from .checkpoints import DurableStages
+            stages = DurableStages(self.checkpoints.for_job(job))
         # One fresh pipeline per job: no process-local cross-tenant dedup state.
         pipe = AsyncPipeline(Pipeline(extractor=self.extractor or ExtractorReglas(),
                                       segundo=ExtractorReglas() if self.extractor else None),
-                             self.ocr, llm_concurrency=1)
+                             self.ocr, llm_concurrency=1, stages=stages)
         if job.media_type == "zip":
             return await pipe.procesar_zip(job.payload, job.filename)
         if job.media_type == "xml":
@@ -172,6 +191,7 @@ async def main():
     import aio_pika
     from psycopg_pool import AsyncConnectionPool
     from .broker import topology
+    from .checkpoints import CheckpointRepository
     from .ocr_pool import OCRPool
     from .runtime import shutdown_event
     from .extractores_async import extractor_llm_async
@@ -195,7 +215,8 @@ async def main():
                 _, queue = await topology(channel)
                 recovery = asyncio.create_task(reconcile(repository, stop))
                 try:
-                    await consume(queue, Worker(repository, PipelineProcessor(ocr, llm)), stop)
+                    processor = PipelineProcessor(ocr, llm, CheckpointRepository(pool))
+                    await consume(queue, Worker(repository, processor), stop)
                 finally:
                     stop.set()
                     await recovery
