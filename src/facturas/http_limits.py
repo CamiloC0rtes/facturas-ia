@@ -7,7 +7,11 @@ for upload paths only:
 - answers 413 from Content-Length without reading the body;
 - counts the bytes actually received (also chunked uploads without
   Content-Length) and stops at the limit with 413;
-- bounds concurrent receptions (503 + Retry-After) before reading anything.
+- bounds the bytes being received at the same time (503 + Retry-After)
+  before reading anything: each request reserves its Content-Length (or the
+  full limit when it declares none) and releases it with its last chunk.
+  Many small uploads pass; a handful of large ones fill the budget. Processing
+  has its own limits (in-flight cap, admission quotas).
 
 Limits are read from app.state at request time (set by the lifespan) so tests
 and deployments can change them without re-importing the app.
@@ -45,7 +49,8 @@ class UploadLimitMiddleware:
             return
         state = scope["app"].state
         limit = getattr(state, "body_limit", DEFAULT_BODY_LIMIT)
-        max_receiving = getattr(state, "max_receiving", 16)
+        budget = getattr(state, "max_receiving_bytes", 4 * limit)
+        declared = None
         for name, value in scope.get("headers", ()):
             if name == b"content-length":
                 try:
@@ -56,13 +61,21 @@ class UploadLimitMiddleware:
                 if declared > limit:
                     await _reject(send, 413, "Request body too large")
                     return
-        receiving = getattr(state, "receiving", 0)
-        if receiving >= max_receiving:
+        reserve = declared if declared is not None else limit
+        receiving = getattr(state, "receiving_bytes", 0)
+        if receiving and receiving + reserve > budget:
             await _reject(send, 503, "Upload capacity exhausted", [(b"retry-after", b"1")])
             return
-        state.receiving = receiving + 1
+        state.receiving_bytes = receiving + reserve
         received = 0
         started = False
+        holding = True
+
+        def release():
+            nonlocal holding
+            if holding:
+                holding = False
+                state.receiving_bytes -= reserve
 
         async def limited_receive():
             nonlocal received
@@ -70,7 +83,12 @@ class UploadLimitMiddleware:
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > limit:
+                    release()
                     raise _TooLarge()
+                if not message.get("more_body", False):
+                    release()  # body complete: reception slot no longer needed
+            elif message["type"] == "http.disconnect":
+                release()
             return message
 
         async def tracking_send(message):
@@ -85,7 +103,7 @@ class UploadLimitMiddleware:
             if not started:
                 await _reject(send, 413, "Request body too large")
         finally:
-            state.receiving -= 1
+            release()
 
 
 def tipo_real(datos: bytes) -> str | None:

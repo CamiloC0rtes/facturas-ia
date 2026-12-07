@@ -14,12 +14,15 @@ Starlette reads and spools the whole multipart body before a handler runs.
 - refuses from `Content-Length` with 413 **without reading the body**;
 - counts bytes actually received (also chunked uploads) and stops with 413 as
   soon as the limit is passed;
-- bounds uploads being received at the same time (503, `Retry-After: 1`).
+- bounds the bytes being received at the same time (503, `Retry-After: 1`):
+  each request reserves its `Content-Length` (the full limit if it declares
+  none) and releases it with its last chunk, so a burst of small uploads
+  passes and a few large ones fill the budget.
 
 | Setting | Default |
 |---|---|
 | `FACTURAS_MAX_UPLOAD_BYTES` (file) | 20 MiB (+64 KiB multipart allowance for the body) |
-| `FACTURAS_MAX_CONCURRENT_UPLOADS` | 16 |
+| `FACTURAS_MAX_RECEIVING_BYTES` | 4 × body limit (~80 MiB) |
 
 The legacy endpoint, which previously read files without limit, now uses the
 same caps. Both endpoints decide the type from the **content** (`%PDF-`,
@@ -93,7 +96,7 @@ billion laughs, external DTD, deep nesting, truncated XML, XXE inside the
 AttachedDocument, size cap; non-PDF, corrupt PDF, too many pages, giant page
 refused before rendering, OCR timeout, invalid PDF next to valid XML, OCR
 address-space cap; body limit by Content-Length without reading, chunked
-cut-off, reception concurrency, legacy endpoint size and disguised type;
+cut-off, reception slot released with the last chunk, byte budget, legacy endpoint size and disguised type;
 delimiter escape and an LLM that obeys an injection (grounded and invented
 values) never reaching an automatic draft.
 
@@ -101,3 +104,8 @@ values) never reaching an automatic draft.
 
 Authentication and tenant isolation, review flow, signature verification,
 retention, and the S3/BYTEA decision.
+
+The first version bounded the *number* of receptions (16). The HTTP benchmark
+showed it: under a burst uvicorn enters the middleware for every connection
+before any body is read, so 50 tiny uploads already got 503. Bounding bytes
+matches the actual risk (memory) and keeps bursts of small invoices working.

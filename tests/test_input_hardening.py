@@ -216,7 +216,7 @@ def test_body_limit_before_parsing_and_reception_concurrency():
             await send({"type": "http.response.body", "body": b""})
 
         middleware = UploadLimitMiddleware(app)
-        state = SimpleNamespace(body_limit=100, max_receiving=2, receiving=0)
+        state = SimpleNamespace(body_limit=100, max_receiving_bytes=150, receiving_bytes=0)
 
         async def never_receive():
             raise AssertionError("body must not be read")
@@ -235,18 +235,34 @@ def test_body_limit_before_parsing_and_reception_concurrency():
         sent.clear()
         await middleware(asgi_scope(state), receive, send)
         assert sent[0]["status"] == 413 and read == [60]
-        assert state.receiving == 0
+        assert state.receiving_bytes == 0
 
-        # Too many uploads being received at once.
+        # The reception slot is released with the last chunk, not after processing.
         sent.clear()
-        state.receiving = 2
-        await middleware(asgi_scope(state), never_receive, send)
+        observed = []
+
+        async def slow_app(scope, receive, send):
+            await receive()
+            observed.append(state.receiving_bytes)  # body complete, still processing
+            await send({"type": "http.response.start", "status": 202, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+        await UploadLimitMiddleware(slow_app)(asgi_scope(state), receive_ok(), send)
+        assert observed == [0] and state.receiving_bytes == 0
+
+        # Byte budget: many small declared uploads fit, one more large one does not.
+        sent.clear()
+        state.receiving_bytes = 100  # e.g. one undeclared upload in progress
+        await middleware(asgi_scope(state, [(b"content-length", b"40")]), receive_ok(), send)
+        assert sent[0]["status"] == 202
+        sent.clear()
+        await middleware(asgi_scope(state), never_receive, send)  # reserves the full 100
         assert sent[0]["status"] == 503
         assert (b"retry-after", b"1") in sent[0]["headers"]
+        assert state.receiving_bytes == 100
 
         # Other paths are untouched.
         sent.clear()
-        state.receiving = 0
+        state.receiving_bytes = 0
         await middleware(asgi_scope(state, [(b"content-length", b"999")], path="/ready"),
                          receive_ok(), send)
         assert sent[0]["status"] == 202

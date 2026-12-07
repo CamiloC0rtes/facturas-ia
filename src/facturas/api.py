@@ -24,13 +24,14 @@ async def lifespan(app: FastAPI):
     llm_limit = int(os.getenv("FACTURAS_LLM_CONCURRENCY", "10"))
     max_inflight = int(os.getenv("FACTURAS_MAX_INFLIGHT", "128"))
     upload_limit = int(os.getenv("FACTURAS_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
-    max_receiving = int(os.getenv("FACTURAS_MAX_CONCURRENT_UPLOADS", "16"))
-    if min(workers, threads, llm_limit, max_inflight, upload_limit, max_receiving) < 1:
+    receiving_budget = int(os.getenv("FACTURAS_MAX_RECEIVING_BYTES",
+                                     str(4 * (upload_limit + MULTIPART_OVERHEAD))))
+    if min(workers, threads, llm_limit, max_inflight, upload_limit, receiving_budget) < 1:
         raise ValueError("Concurrency limits must be positive")
     # Enforced by UploadLimitMiddleware before multipart parsing.
     app.state.body_limit = upload_limit + MULTIPART_OVERHEAD
-    app.state.max_receiving = max_receiving
-    app.state.receiving = 0
+    app.state.max_receiving_bytes = receiving_budget
+    app.state.receiving_bytes = 0
     app.state.upload_limit = upload_limit
     llm = extractor_llm_async(os.getenv("FACTURAS_LLM"))
     try:
