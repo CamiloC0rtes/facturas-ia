@@ -30,6 +30,10 @@ def test_durable_api_contract(monkeypatch):
     monkeypatch.setenv("FACTURAS_DURABLE_TENANT", tenant)
     monkeypatch.setenv("FACTURAS_DURABLE_TOKEN", TOKEN)
     monkeypatch.setenv("FACTURAS_MAX_UPLOAD_BYTES", "16")
+    # Shared test databases keep jobs from other tests; backpressure is tested
+    # separately in test_backpressure.py.
+    monkeypatch.setenv("FACTURAS_MAX_GLOBAL_BACKLOG", str(10 ** 9))
+    monkeypatch.setenv("FACTURAS_MAX_BACKLOG_AGE_SECONDS", str(10 ** 9))
     for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTURAS_LLM"):
         monkeypatch.delenv(key, raising=False)
     from facturas.api import app

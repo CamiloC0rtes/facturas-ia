@@ -14,7 +14,7 @@ from fastapi import APIRouter, File, Header, HTTPException, Request, Response, U
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi import Depends
 
-from .admission import AdmissionRepository, IdempotencyConflict
+from .admission import AdmissionLimits, AdmissionRepository, Backpressure, IdempotencyConflict
 
 router = APIRouter(prefix="/v2", tags=["durable"])
 bearer = HTTPBearer(auto_error=False)
@@ -28,6 +28,7 @@ async def durable_resources(app):
         yield
         return
     from psycopg_pool import AsyncConnectionPool
+    from .db import connection_kwargs
     tenant = UUID(os.environ["FACTURAS_DURABLE_TENANT"])
     token = os.environ["FACTURAS_DURABLE_TOKEN"]
     if len(token) < 32 or not token.isascii():
@@ -36,14 +37,16 @@ async def durable_resources(app):
     concurrency = int(os.getenv("FACTURAS_DURABLE_CONCURRENCY", "8"))
     if min(limit, concurrency) < 1:
         raise ValueError("durable limits must be positive")
-    async with AsyncConnectionPool(dsn, min_size=1, max_size=concurrency,
-                                   timeout=5, open=False) as pool:
+    admission_limits = AdmissionLimits.from_env()
+    async with AsyncConnectionPool(dsn, min_size=1, max_size=concurrency, timeout=5,
+                                   kwargs=connection_kwargs(), open=False) as pool:
         await pool.wait(timeout=10)
         # Migrations are explicit; fail startup if the admission schema is absent.
         async with pool.connection() as conn:
             await conn.execute("SELECT job_id FROM processing_jobs LIMIT 0")
             await conn.execute("SELECT event_id FROM outbox_events LIMIT 0")
-        app.state.admission = AdmissionRepository(pool)
+        app.state.admission = AdmissionRepository(pool, admission_limits)
+        app.state.durable_pool = pool
         app.state.durable_tenant = tenant
         app.state.durable_token = token
         app.state.durable_limit = limit
@@ -93,6 +96,10 @@ async def admit(request: Request, response: Response, archivo: UploadFile = File
             result = await state.admission.admit(tenant, key, filename, media, payload)
         except IdempotencyConflict:
             raise HTTPException(409, "Idempotency key reused with different input") from None
+        except Backpressure as exc:
+            # Nothing was stored: retry later with the same key.
+            raise HTTPException(exc.status_code, exc.reason,
+                                headers={"Retry-After": str(exc.retry_after)}) from None
         except (Error, PoolTimeout):
             raise HTTPException(503, "Admission unavailable; retry with the same key",
                                 headers={"Retry-After": "1"}) from None

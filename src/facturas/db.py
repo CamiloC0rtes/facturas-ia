@@ -7,6 +7,24 @@ import os
 from importlib.resources import files
 
 
+def connection_kwargs() -> dict:
+    """Server-side safety limits for service pools (not for migrations).
+
+    statement_timeout bounds any query, lock_timeout bounds waiting for row or
+    advisory locks, idle_in_transaction_session_timeout kills a connection left
+    inside a transaction (e.g. a stuck process). All in milliseconds.
+    """
+    values = {
+        "statement_timeout": int(os.getenv("FACTURAS_DB_STATEMENT_TIMEOUT_MS", "15000")),
+        "lock_timeout": int(os.getenv("FACTURAS_DB_LOCK_TIMEOUT_MS", "5000")),
+        "idle_in_transaction_session_timeout":
+            int(os.getenv("FACTURAS_DB_IDLE_TX_TIMEOUT_MS", "30000")),
+    }
+    if min(values.values()) < 1:
+        raise ValueError("database timeouts must be positive")
+    return {"options": " ".join(f"-c {k}={v}" for k, v in values.items())}
+
+
 async def migrate(dsn: str) -> None:
     import psycopg
 
