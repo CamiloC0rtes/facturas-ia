@@ -24,7 +24,7 @@ def decode_message(body: bytes):
 
 class Worker:
     def __init__(self, repository, processor, *, lease_seconds=90, heartbeat_seconds=20,
-                 deadline_seconds=180):
+                 deadline_seconds=180, finalizer=None):
         if not 0 < heartbeat_seconds < lease_seconds / 2 or deadline_seconds <= 0:
             raise ValueError("invalid worker timing")
         self.repository = repository
@@ -34,6 +34,9 @@ class Worker:
         self.deadline_seconds = deadline_seconds
         # Only processors that persist intent before external calls are retryable.
         self.checkpointed = bool(getattr(processor, "durable_checkpoints", False))
+        # finalization.Finalizer: verified identity, unique draft and terminal
+        # status in one fenced transaction. None keeps the PR-04 review gate.
+        self.finalizer = finalizer
 
     async def _heartbeat(self, job):
         while True:
@@ -58,6 +61,23 @@ class Worker:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(processing, heartbeat, return_exceptions=True)
+
+    async def _commit_result(self, job, result):
+        if self.finalizer is not None:
+            await self.finalizer.finalize(job, result)
+            return
+        # Without a finalizer, never expose an automatic draft in the durable path:
+        # fiscal identity and currency are not independently verified.
+        from .models import Decision, Hallazgo, Severidad
+        if result.decision == Decision.AUTOMATICO:
+            result.decision = Decision.REVISION
+            result.cobro = None
+            result.hallazgos.append(Hallazgo(
+                regla="identidad_fiscal_pendiente", severidad=Severidad.ERROR,
+                mensaje="Identidad fiscal y moneda requieren verificacion independiente"))
+        status = "FAILED" if result.decision == Decision.RECHAZADO else "REVIEW_REQUIRED"
+        await self.repository.complete(job, status,
+                                       result.model_dump(mode="json", exclude={"texto"}))
 
     async def handle(self, message):
         try:
@@ -96,18 +116,7 @@ class Worker:
                     await self.repository.complete(job, "REVIEW_REQUIRED", None,
                                                    "PROCESSING_UNCERTAIN")
             else:
-                # Until fiscal identity and currency are independently verified,
-                # never expose an automatic draft in the durable path.
-                from .models import Decision, Hallazgo, Severidad
-                if result.decision == Decision.AUTOMATICO:
-                    result.decision = Decision.REVISION
-                    result.cobro = None
-                    result.hallazgos.append(Hallazgo(
-                        regla="identidad_fiscal_pendiente", severidad=Severidad.ERROR,
-                        mensaje="Identidad fiscal y moneda requieren verificacion independiente"))
-                status = "FAILED" if result.decision == Decision.RECHAZADO else "REVIEW_REQUIRED"
-                await self.repository.complete(job, status,
-                                               result.model_dump(mode="json", exclude={"texto"}))
+                await self._commit_result(job, result)
             # All processing paths commit (terminal or delayed retry) before acknowledging.
             await message.ack()
         except asyncio.CancelledError:
@@ -192,11 +201,17 @@ async def main():
     from psycopg_pool import AsyncConnectionPool
     from .broker import topology
     from .checkpoints import CheckpointRepository
+    from .finalization import Finalizer
+    from .fiscal import verifier_from_env
     from .ocr_pool import OCRPool
     from .runtime import shutdown_event
     from .extractores_async import extractor_llm_async
 
     stop = shutdown_event()
+    # Fiscal verification policy fails fast on unknown values. Default: none,
+    # so every automatic decision still goes to review.
+    verifier = verifier_from_env()
+    logger.info("fiscal verifier: %s", verifier.name)
     # No paid provider by default. Explicit opt-in only; no blind retries.
     llm_provider = os.getenv("FACTURAS_WORKER_LLM")
     llm = extractor_llm_async(llm_provider) if llm_provider else None
@@ -216,7 +231,8 @@ async def main():
                 recovery = asyncio.create_task(reconcile(repository, stop))
                 try:
                     processor = PipelineProcessor(ocr, llm, CheckpointRepository(pool))
-                    await consume(queue, Worker(repository, processor), stop)
+                    finalizer = Finalizer(pool, verifier)
+                    await consume(queue, Worker(repository, processor, finalizer=finalizer), stop)
                 finally:
                     stop.set()
                     await recovery
