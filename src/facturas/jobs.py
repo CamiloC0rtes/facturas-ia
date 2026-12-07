@@ -9,35 +9,72 @@ TERMINAL = frozenset({"COMPLETED", "REVIEW_REQUIRED", "FAILED"})
 RETRY_BASE_SECONDS = 5
 RETRY_MAX_SECONDS = 300
 
-# One expression, shared by the reconciler and worker failures, decides whether a
-# PROCESSING attempt may be retried. Order matters: a legacy attempt (no intent
-# protocol) or an unanswered external call is never retried; budget is checked
-# after safety.
-_AMBIGUOUS = """EXISTS (
-    SELECT 1 FROM stage_artifacts i
-    WHERE i.tenant_id=j.tenant_id AND i.job_id=j.job_id AND i.stage='LLM_INTENT'
-      AND NOT EXISTS (
-        SELECT 1 FROM stage_artifacts x
-        WHERE x.tenant_id=i.tenant_id AND x.job_id=i.job_id
-          AND x.stage='EXTRACTED' AND x.cache_key=i.cache_key))"""
+# One expression, shared by the reconciler and worker failures, names the reason
+# a PROCESSING attempt must go to review because of external inference, or NULL.
+# Sources: this job's attempts still SENDING or UNKNOWN (PR-06 ledger), any
+# inference this job depends on that is UNKNOWN, invalid or rejected, and PR-05a
+# intent markers without extraction (jobs claimed before the ledger existed).
+_LLM_REVIEW = """CASE
+    WHEN EXISTS (
+        SELECT 1 FROM llm_attempts a
+        WHERE a.tenant_id=j.tenant_id AND a.job_id=j.job_id AND a.status IN ('SENDING','UNKNOWN'))
+      OR EXISTS (
+        SELECT 1 FROM job_inferences ji JOIN llm_inferences li USING (tenant_id, inference_id)
+        WHERE ji.tenant_id=j.tenant_id AND ji.job_id=j.job_id AND li.status='UNKNOWN')
+      OR EXISTS (
+        SELECT 1 FROM stage_artifacts i
+        WHERE i.tenant_id=j.tenant_id AND i.job_id=j.job_id AND i.stage='LLM_INTENT'
+          AND NOT EXISTS (
+            SELECT 1 FROM stage_artifacts x
+            WHERE x.tenant_id=i.tenant_id AND x.job_id=i.job_id
+              AND x.stage='EXTRACTED' AND x.cache_key=i.cache_key))
+      THEN 'LLM_OUTCOME_UNKNOWN'
+    WHEN EXISTS (
+        SELECT 1 FROM job_inferences ji JOIN llm_inferences li USING (tenant_id, inference_id)
+        WHERE ji.tenant_id=j.tenant_id AND ji.job_id=j.job_id AND li.status='INVALID_OUTPUT')
+      THEN 'LLM_INVALID_OUTPUT'
+    WHEN EXISTS (
+        SELECT 1 FROM job_inferences ji JOIN llm_inferences li USING (tenant_id, inference_id)
+        WHERE ji.tenant_id=j.tenant_id AND ji.job_id=j.job_id AND li.status='REJECTED_PERMANENT')
+      THEN 'LLM_REJECTED'
+    END"""
 
 
-def _disposition(protocol_ok: bool, ambiguous: bool, attempts: int, max_attempts: int,
+def _disposition(protocol_ok: bool, llm_review: str | None, attempts: int, max_attempts: int,
                  retry_code: str):
-    """Return (status, error_code) for an attempt that did not finish."""
+    """Return (status, error_code) for an attempt that did not finish.
+
+    Order matters: a legacy attempt (no intent protocol) or an external call that
+    needs review is never retried; budget is checked after safety.
+    """
     if not protocol_ok:
         # Pre-PR-05 behaviour: the attempt cannot prove that nothing was sent.
         return "REVIEW_REQUIRED", ("WORKER_LEASE_EXPIRED" if retry_code == "WORKER_LEASE_EXPIRED"
                                    else "PROCESSING_UNCERTAIN")
-    if ambiguous:
-        return "REVIEW_REQUIRED", "LLM_OUTCOME_UNKNOWN"
+    if llm_review:
+        return "REVIEW_REQUIRED", llm_review
     if attempts >= max_attempts:
         return "REVIEW_REQUIRED", "ATTEMPTS_EXHAUSTED"
     return "RETRY_PENDING", retry_code
 
 
 async def _release(conn, tenant_id, job_id, attempts, status, error_code):
-    """Leave PROCESSING. A retry gets a delayed outbox event in the same transaction."""
+    """Leave PROCESSING. A retry gets a delayed outbox event in the same transaction.
+
+    Requests this job left SENDING become UNKNOWN (with their inference), so other
+    jobs stop waiting on them; a late response may still complete them.
+    """
+    await conn.execute("""
+        WITH lost AS (
+            UPDATE llm_attempts SET status='UNKNOWN', error_class='WorkerGone',
+                finished_at=clock_timestamp()
+            WHERE tenant_id=%s AND job_id=%s AND status='SENDING'
+            RETURNING inference_id, attempt_id)
+        UPDATE llm_inferences li SET status='UNKNOWN', lease_token=NULL, lease_until=NULL,
+            updated_at=clock_timestamp()
+        FROM lost WHERE li.tenant_id=%s AND li.inference_id=lost.inference_id
+          AND li.current_attempt_id=lost.attempt_id AND li.status='IN_FLIGHT'
+    """, (tenant_id, job_id, tenant_id))
     if status == "RETRY_PENDING":
         cur = await conn.execute("""
             UPDATE processing_jobs SET status='RETRY_PENDING', error_code=%s,
@@ -151,7 +188,7 @@ class JobRepository:
             async with conn.transaction():
                 cur = await conn.execute(f"""
                     SELECT j.attempts, j.max_attempts, j.checkpoint_epoch = j.version,
-                           {_AMBIGUOUS}
+                           {_LLM_REVIEW}
                     FROM processing_jobs j
                     WHERE j.tenant_id=%s AND j.job_id=%s AND j.status='PROCESSING'
                       AND j.lease_owner=%s AND j.version=%s AND j.lease_until > clock_timestamp()
@@ -160,8 +197,8 @@ class JobRepository:
                 row = await cur.fetchone()
                 if row is None:
                     raise LostLease()
-                attempts, max_attempts, protocol_ok, ambiguous = row
-                status, code = _disposition(bool(protocol_ok), ambiguous, attempts,
+                attempts, max_attempts, protocol_ok, llm_review = row
+                status, code = _disposition(bool(protocol_ok), llm_review, attempts,
                                             max_attempts, error_code)
                 await _release(conn, job.tenant_id, job.job_id, attempts, status, code)
                 return status
@@ -188,14 +225,14 @@ class JobRepository:
                     SELECT j.tenant_id, j.job_id, j.attempts, j.max_attempts,
                            j.checkpoint_epoch IS NOT DISTINCT FROM j.version
                                AND j.checkpoint_epoch IS NOT NULL,
-                           {_AMBIGUOUS}
+                           {_LLM_REVIEW}
                     FROM processing_jobs j
                     WHERE j.status='PROCESSING' AND j.lease_until <= clock_timestamp()
                     ORDER BY j.lease_until LIMIT %s FOR UPDATE SKIP LOCKED
                 """, (limit,))
                 rows = await cur.fetchall()
-                for tenant_id, job_id, attempts, max_attempts, protocol_ok, ambiguous in rows:
-                    status, code = _disposition(bool(protocol_ok), ambiguous, attempts,
+                for tenant_id, job_id, attempts, max_attempts, protocol_ok, llm_review in rows:
+                    status, code = _disposition(bool(protocol_ok), llm_review, attempts,
                                                 max_attempts, "WORKER_LEASE_EXPIRED")
                     await _release(conn, tenant_id, job_id, attempts, status, code)
                 return len(rows)

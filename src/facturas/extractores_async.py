@@ -1,4 +1,10 @@
-"""Async provider adapters; sync consumers keep using extractores.py."""
+"""Async provider adapters; sync consumers keep using extractores.py.
+
+Each adapter separates build_request (pure), send (the only network I/O) and
+parse (raw structured output, usage, provider request id), so the durable
+inference ledger can record intent before send and persist the raw response
+before validation. _inferir composes them exactly as before.
+"""
 from __future__ import annotations
 
 import json
@@ -33,8 +39,8 @@ class ExtractorOpenAIAsync:
             client = AsyncOpenAI(timeout=timeout, max_retries=0)
         self.client = client
 
-    async def _inferir(self, contenido, *, vision=False):
-        resp = await self.client.chat.completions.create(
+    def build_request(self, contenido, *, vision=False):
+        return dict(
             model=self.modelo,
             temperature=0,
             messages=[
@@ -46,10 +52,28 @@ class ExtractorOpenAIAsync:
                 "json_schema": {"name": "factura", "strict": True, "schema": SCHEMA_ESTRICTO},
             },
         )
-        return a_modelo(json.loads(resp.choices[0].message.content))
+
+    async def send(self, request):
+        return await self.client.chat.completions.create(**request)
+
+    @staticmethod
+    def parse(resp):
+        usage = getattr(resp, "usage", None)
+        return (json.loads(resp.choices[0].message.content),
+                {"input_tokens": getattr(usage, "prompt_tokens", None),
+                 "output_tokens": getattr(usage, "completion_tokens", None)},
+                getattr(resp, "id", None))
+
+    async def _inferir(self, contenido, *, vision=False):
+        raw, _, _ = self.parse(await self.send(self.build_request(contenido, vision=vision)))
+        return a_modelo(raw)
+
+    @staticmethod
+    def contenido_texto(texto):
+        return f"<factura>\n{texto}\n</factura>"
 
     async def extraer(self, texto):
-        return await self._inferir(f"<factura>\n{texto}\n</factura>")
+        return await self._inferir(self.contenido_texto(texto))
 
     async def aclose(self):
         if self._owns_client:
@@ -68,8 +92,8 @@ class ExtractorClaudeAsync:
             client = AsyncAnthropic(timeout=timeout, max_retries=0)
         self.client = client
 
-    async def _inferir(self, contenido, *, vision=False):
-        resp = await self.client.messages.create(
+    def build_request(self, contenido, *, vision=False):
+        return dict(
             model=self.modelo,
             max_tokens=1500,
             temperature=0,
@@ -78,13 +102,31 @@ class ExtractorClaudeAsync:
             tool_choice={"type": "tool", "name": TOOL["name"]},
             messages=[{"role": "user", "content": contenido}],
         )
+
+    async def send(self, request):
+        return await self.client.messages.create(**request)
+
+    @staticmethod
+    def parse(resp):
         bloque = next((b for b in resp.content if b.type == "tool_use"), None)
         if bloque is None:
             raise ValueError("Claude did not return the requested extraction tool")
-        return a_modelo(bloque.input)
+        usage = getattr(resp, "usage", None)
+        return (bloque.input,
+                {"input_tokens": getattr(usage, "input_tokens", None),
+                 "output_tokens": getattr(usage, "output_tokens", None)},
+                getattr(resp, "id", None))
+
+    async def _inferir(self, contenido, *, vision=False):
+        raw, _, _ = self.parse(await self.send(self.build_request(contenido, vision=vision)))
+        return a_modelo(raw)
+
+    @staticmethod
+    def contenido_texto(texto):
+        return f"<factura>\n{texto}\n</factura>"
 
     async def extraer(self, texto):
-        return await self._inferir(f"<factura>\n{texto}\n</factura>")
+        return await self._inferir(self.contenido_texto(texto))
 
     async def aclose(self):
         if self._owns_client:
@@ -94,23 +136,31 @@ class ExtractorClaudeAsync:
 class ExtractorVisionOpenAIAsync(ExtractorOpenAIAsync):
     nombre = "openai_vision"
 
-    async def extraer_imagenes(self, imagenes):
+    @staticmethod
+    def contenido_imagenes(imagenes):
         contenido = [{"type": "text", "text": "Extrae los datos de esta factura."}]
         contenido += [{"type": "image_url", "image_url": {
             "url": f"data:image/png;base64,{_b64(im)}", "detail": "high"
         }} for im in imagenes]
-        return await self._inferir(contenido, vision=True)
+        return contenido
+
+    async def extraer_imagenes(self, imagenes):
+        return await self._inferir(self.contenido_imagenes(imagenes), vision=True)
 
 
 class ExtractorVisionClaudeAsync(ExtractorClaudeAsync):
     nombre = "claude_vision"
 
-    async def extraer_imagenes(self, imagenes):
+    @staticmethod
+    def contenido_imagenes(imagenes):
         contenido = [{"type": "image", "source": {
             "type": "base64", "media_type": "image/png", "data": _b64(im)
         }} for im in imagenes]
         contenido.append({"type": "text", "text": "Extrae los datos de esta factura."})
-        return await self._inferir(contenido, vision=True)
+        return contenido
+
+    async def extraer_imagenes(self, imagenes):
+        return await self._inferir(self.contenido_imagenes(imagenes), vision=True)
 
 
 def extractor_llm_async(proveedor=None, modelo=None, prompt_version=None, *, timeout=30.0):
