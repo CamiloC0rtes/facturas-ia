@@ -1,6 +1,7 @@
 """Durable job state transitions. Database clock is authoritative."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
@@ -8,6 +9,9 @@ from uuid import UUID, uuid4
 TERMINAL = frozenset({"COMPLETED", "REVIEW_REQUIRED", "FAILED"})
 RETRY_BASE_SECONDS = 5
 RETRY_MAX_SECONDS = 300
+# Global time budget: a job older than this is not retried again, whatever the
+# reason it was waiting (deferrals do not consume attempts, so this bounds them).
+DEFAULT_TIME_BUDGET_SECONDS = 24 * 3600
 
 # One expression, shared by the reconciler and worker failures, names the reason
 # a PROCESSING attempt must go to review because of external inference, or NULL.
@@ -41,7 +45,7 @@ _LLM_REVIEW = """CASE
 
 
 def _disposition(protocol_ok: bool, llm_review: str | None, attempts: int, max_attempts: int,
-                 retry_code: str):
+                 retry_code: str, *, too_old: bool = False):
     """Return (status, error_code) for an attempt that did not finish.
 
     Order matters: a legacy attempt (no intent protocol) or an external call that
@@ -53,12 +57,15 @@ def _disposition(protocol_ok: bool, llm_review: str | None, attempts: int, max_a
                                    else "PROCESSING_UNCERTAIN")
     if llm_review:
         return "REVIEW_REQUIRED", llm_review
+    if too_old:
+        return "REVIEW_REQUIRED", "TIME_BUDGET_EXHAUSTED"
     if attempts >= max_attempts:
         return "REVIEW_REQUIRED", "ATTEMPTS_EXHAUSTED"
     return "RETRY_PENDING", retry_code
 
 
-async def _release(conn, tenant_id, job_id, attempts, status, error_code):
+async def _release(conn, tenant_id, job_id, attempts, status, error_code, *,
+                   retry_after=None, refund_attempt=False):
     """Leave PROCESSING. A retry gets a delayed outbox event in the same transaction.
 
     Requests this job left SENDING become UNKNOWN (with their inference), so other
@@ -76,15 +83,22 @@ async def _release(conn, tenant_id, job_id, attempts, status, error_code):
           AND li.current_attempt_id=lost.attempt_id AND li.status='IN_FLIGHT'
     """, (tenant_id, job_id, tenant_id))
     if status == "RETRY_PENDING":
+        # A deferral (nothing sent: limit, breaker, throttle) waits what it was
+        # told plus up to 20 % jitter and gives the attempt back; a failure uses
+        # exponential backoff with jitter.
         cur = await conn.execute("""
             UPDATE processing_jobs SET status='RETRY_PENDING', error_code=%s,
                 lease_owner=NULL, lease_until=NULL, version=version+1,
-                available_at=clock_timestamp() + least(%s, %s * power(2, greatest(%s - 1, 0)))
-                    * (0.5 + random() / 2) * interval '1 second',
+                attempts=CASE WHEN %s THEN greatest(attempts - 1, 0) ELSE attempts END,
+                available_at=clock_timestamp() + CASE WHEN %s::float8 IS NOT NULL
+                    THEN %s::float8 * (1 + random() / 5)
+                    ELSE least(%s, %s * power(2, greatest(%s - 1, 0))) * (0.5 + random() / 2)
+                    END * interval '1 second',
                 updated_at=clock_timestamp()
             WHERE tenant_id=%s AND job_id=%s
             RETURNING available_at
-        """, (error_code, RETRY_MAX_SECONDS, RETRY_BASE_SECONDS, attempts, tenant_id, job_id))
+        """, (error_code, bool(refund_attempt), retry_after, retry_after, RETRY_MAX_SECONDS,
+              RETRY_BASE_SECONDS, attempts, tenant_id, job_id))
         available_at = (await cur.fetchone())[0]
         # Same notification contract as admission/reconciliation ("job is ready to
         # claim"), so workers that predate this migration still accept it.
@@ -118,8 +132,14 @@ class Job:
 
 
 class JobRepository:
-    def __init__(self, pool):
+    def __init__(self, pool, *, time_budget_seconds=None):
+        if time_budget_seconds is None:
+            time_budget_seconds = int(os.getenv("FACTURAS_JOB_TIME_BUDGET_SECONDS",
+                                                DEFAULT_TIME_BUDGET_SECONDS))
+        if time_budget_seconds < 1:
+            raise ValueError("positive time budget required")
         self.pool = pool
+        self.time_budget_seconds = time_budget_seconds
 
     async def claim(self, tenant_id: UUID, job_id: UUID, *, lease_seconds=90,
                     checkpointed=False):
@@ -179,28 +199,38 @@ class JobRepository:
                 if cur.rowcount != 1:
                     raise LostLease()
 
-    async def release_after_failure(self, job: Job, error_code="LOCAL_STAGE_FAILED"):
-        """Fenced exit for a failed attempt: retry only when provably safe.
+    async def release_after_failure(self, job: Job, error_code="LOCAL_STAGE_FAILED", *,
+                                    retry_after=None, refund_attempt=False):
+        """Fenced exit for a failed or deferred attempt: retry only when provably safe.
 
+        retry_after/refund_attempt describe a deferral where nothing was sent.
         Returns the new status. Raises LostLease if this worker no longer owns it.
         """
         async with self.pool.connection() as conn:
             async with conn.transaction():
-                cur = await conn.execute(f"""
-                    SELECT j.attempts, j.max_attempts, j.checkpoint_epoch = j.version,
-                           {_LLM_REVIEW}
-                    FROM processing_jobs j
-                    WHERE j.tenant_id=%s AND j.job_id=%s AND j.status='PROCESSING'
-                      AND j.lease_owner=%s AND j.version=%s AND j.lease_until > clock_timestamp()
+                # Lock and fence first; evaluate ledger state in a new statement
+                # so it sees anything committed while this one waited.
+                cur = await conn.execute("""
+                    SELECT 1 FROM processing_jobs
+                    WHERE tenant_id=%s AND job_id=%s AND status='PROCESSING'
+                      AND lease_owner=%s AND version=%s AND lease_until > clock_timestamp()
                     FOR UPDATE
                 """, (job.tenant_id, job.job_id, job.owner, job.version))
-                row = await cur.fetchone()
-                if row is None:
+                if await cur.fetchone() is None:
                     raise LostLease()
-                attempts, max_attempts, protocol_ok, llm_review = row
-                status, code = _disposition(bool(protocol_ok), llm_review, attempts,
-                                            max_attempts, error_code)
-                await _release(conn, job.tenant_id, job.job_id, attempts, status, code)
+                cur = await conn.execute(f"""
+                    SELECT j.attempts, j.max_attempts, j.checkpoint_epoch = j.version,
+                           {_LLM_REVIEW},
+                           j.created_at < clock_timestamp() - %s * interval '1 second'
+                    FROM processing_jobs j WHERE j.tenant_id=%s AND j.job_id=%s
+                """, (self.time_budget_seconds, job.tenant_id, job.job_id))
+                row = await cur.fetchone()
+                attempts, max_attempts, protocol_ok, llm_review, too_old = row
+                budget_attempts = attempts - 1 if refund_attempt else attempts
+                status, code = _disposition(bool(protocol_ok), llm_review, budget_attempts,
+                                            max_attempts, error_code, too_old=too_old)
+                await _release(conn, job.tenant_id, job.job_id, attempts, status, code,
+                               retry_after=retry_after, refund_attempt=refund_attempt)
                 return status
 
     async def disposition(self, tenant_id, job_id):
@@ -225,15 +255,18 @@ class JobRepository:
                     SELECT j.tenant_id, j.job_id, j.attempts, j.max_attempts,
                            j.checkpoint_epoch IS NOT DISTINCT FROM j.version
                                AND j.checkpoint_epoch IS NOT NULL,
-                           {_LLM_REVIEW}
+                           {_LLM_REVIEW},
+                           j.created_at < clock_timestamp() - %s * interval '1 second'
                     FROM processing_jobs j
                     WHERE j.status='PROCESSING' AND j.lease_until <= clock_timestamp()
                     ORDER BY j.lease_until LIMIT %s FOR UPDATE SKIP LOCKED
-                """, (limit,))
+                """, (self.time_budget_seconds, limit))
                 rows = await cur.fetchall()
-                for tenant_id, job_id, attempts, max_attempts, protocol_ok, llm_review in rows:
+                for (tenant_id, job_id, attempts, max_attempts, protocol_ok, llm_review,
+                     too_old) in rows:
                     status, code = _disposition(bool(protocol_ok), llm_review, attempts,
-                                                max_attempts, "WORKER_LEASE_EXPIRED")
+                                                max_attempts, "WORKER_LEASE_EXPIRED",
+                                                too_old=too_old)
                     await _release(conn, tenant_id, job_id, attempts, status, code)
                 return len(rows)
 
