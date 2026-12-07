@@ -4,7 +4,7 @@
 **Repositorio:** [CamiloC0rtes/facturas-ia](https://github.com/CamiloC0rtes/facturas-ia)  
 **Base verificada:** `main` en `ee6523199414a3a5df134cc3bc7ba820266d8c9f` (7 dic 2026, tras fusionar #5, #6 y #7)  
 **Avance por entregas:** 6/11 integradas (PR-05 se entregó en dos partes, 05a y 05b). No equivale a porcentaje de esfuerzo ni a preparación productiva.  
-**Próximo paso:** PR-07, resiliencia, cuotas y backpressure.
+**Próximo paso:** PR-07a (protección del proveedor) en revisión; luego PR-07b (backpressure de admisión, reconciliador, DLQ, timeouts DB, apagado).
 
 Este documento es el handoff operativo actualizado. Complementa el plan original `docs/FACTURAS_AI_IMPLEMENTATION_PLAN.md`. La numeración del plan original difiere de la ejecución real porque admisión/outbox se incorporaron en PR-03 y RabbitMQ/API de resultados en PR-04. Para las entregas futuras prevalece la numeración de este documento. No repetir PR-01 a PR-06.
 
@@ -19,7 +19,8 @@ Este documento es el handoff operativo actualizado. Complementa el plan original
 | [#5](https://github.com/CamiloC0rtes/facturas-ia/pull/5) | PR-05a: checkpoints, intención LLM, reintento seguro y presupuesto | Integrado |
 | [#6](https://github.com/CamiloC0rtes/facturas-ia/pull/6) | PR-05b: finalización transaccional e identidad verificada | Integrado |
 | [#7](https://github.com/CamiloC0rtes/facturas-ia/pull/7) | PR-06: ledger de inferencias y control de ambigüedad | Integrado |
-| PR-07 | Resiliencia, límites, cuotas y retries | Pendiente |
+| PR-07a | Límites RPM/TPM/concurrencia, circuit breaker, Retry-After, presupuesto de tiempo | En revisión (draft) |
+| PR-07b | Backpressure de admisión, reconciliador, DLQ, timeouts DB, apagado | Pendiente |
 | PR-08 | Seguridad, privacidad y calidad fiscal | Pendiente |
 | PR-09 | Observabilidad y operación | Pendiente |
 | PR-10 | Carga, fallos reales y validación final | Pendiente |
@@ -126,10 +127,12 @@ Implementado en `feature/pr-06-inference-ledger` (ver `docs/inference-ledger.md`
 
 **Rama:** `feature/pr-07-resilience`. Depende de PR-05/06.
 
-- [ ] Establecer deadlines por etapa, máximo de intentos y presupuesto temporal global; clasificar errores permanentes, transitorios, cuota agotada y ambiguos.
-- [ ] Retry durable con available_at, backoff exponencial con jitter, Retry-After y outbox atómico; liberar capacidad durante espera.
-- [ ] Presupuesto distribuido de RPM, TPM y concurrencia por proveedor/modelo y tenant; evaluar Redis con operación atómica. Concurrencia no equivale a rate limit. Fail-closed/conservador si control global indisponible.
-- [ ] Circuit breaker compartido, sondas limitadas HALF_OPEN y recuperación gradual; no escalar por 429.
+Dividido en **PR-07a** (`feature/pr-07a-provider-protection`, ver `docs/provider-protection.md`: límites y breaker en PostgreSQL, no Redis, dentro de la transacción del ledger; los aplazamientos no consumen intentos y los acota un presupuesto global de tiempo por job) y **PR-07b** (resto de puntos). Deadlines por etapa: se mantienen el timeout del proveedor y el deadline del intento; se añadió el presupuesto global de tiempo.
+
+- [x] Establecer deadlines por etapa, máximo de intentos y presupuesto temporal global; clasificar errores permanentes, transitorios, cuota agotada y ambiguos.
+- [x] Retry durable con available_at, backoff exponencial con jitter, Retry-After y outbox atómico; liberar capacidad durante espera.
+- [x] Presupuesto distribuido de RPM, TPM y concurrencia por proveedor/modelo y tenant; evaluar Redis con operación atómica. Concurrencia no equivale a rate limit. Fail-closed/conservador si control global indisponible.
+- [x] Circuit breaker compartido, sondas limitadas HALF_OPEN y recuperación gradual; no escalar por 429.
 - [ ] Backpressure por backlog, edad, bytes y cuotas tenant; rechazo 429/503 documentado; admisión idempotente debe poder devolver job existente incluso bajo saturación cuando sea seguro.
 - [ ] Revisar reconciliación actual: renotificaciones periódicas pueden amplificar tráfico bajo backlog; usar generaciones, intervalos y límites; reconciliar outbox y jobs sin tormentas.
 - [ ] DLQ diagnóstica con replay autenticado/auditado, no requeue infinito. Evaluar política de dead-letter confiable y topología de quorum replicada.

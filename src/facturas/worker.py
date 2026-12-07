@@ -108,8 +108,15 @@ class Worker:
                     # Intent markers are durable before every external call, so the
                     # database decides: retry with backoff only if nothing is
                     # unanswered and budget remains; otherwise review.
-                    status = await self.repository.release_after_failure(
-                        job, "LOCAL_STAGE_FAILED")
+                    from .provider_guard import Deferred
+                    if isinstance(exc, Deferred):
+                        # Nothing was sent: wait as told, attempt given back.
+                        status = await self.repository.release_after_failure(
+                            job, exc.error_code, retry_after=exc.retry_after,
+                            refund_attempt=exc.refund_attempt)
+                    else:
+                        status = await self.repository.release_after_failure(
+                            job, "LOCAL_STAGE_FAILED")
                     logger.warning("job attempt failed (%s): %s", type(exc).__name__, status)
                 else:
                     logger.warning("job processing uncertain: %s", type(exc).__name__)
@@ -207,6 +214,7 @@ async def main():
     from .checkpoints import CheckpointRepository
     from .finalization import Finalizer
     from .ledger import InferenceLedger, PriceTable
+    from .provider_guard import ProviderGuard
     from .fiscal import verifier_from_env
     from .ocr_pool import OCRPool
     from .runtime import shutdown_event
@@ -235,8 +243,8 @@ async def main():
                 _, queue = await topology(channel)
                 recovery = asyncio.create_task(reconcile(repository, stop))
                 try:
-                    processor = PipelineProcessor(ocr, llm, CheckpointRepository(pool),
-                                                  InferenceLedger(pool, PriceTable.from_env()))
+                    ledger = InferenceLedger(pool, PriceTable.from_env(), guard=ProviderGuard())
+                    processor = PipelineProcessor(ocr, llm, CheckpointRepository(pool), ledger)
                     finalizer = Finalizer(pool, verifier)
                     await consume(queue, Worker(repository, processor, finalizer=finalizer), stop)
                 finally:
