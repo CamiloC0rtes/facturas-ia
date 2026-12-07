@@ -209,6 +209,12 @@ class InferenceLedger:
                     VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING
                 """, (job.tenant_id, uuid4(), fp, provider, model, prompt_version,
                       schema_version))
+                # Lock, then read in a new statement so subqueries see attempts
+                # committed while this transaction waited (READ COMMITTED).
+                await conn.execute("""
+                    SELECT 1 FROM llm_inferences WHERE tenant_id=%s AND fingerprint=%s
+                    FOR UPDATE
+                """, (job.tenant_id, fp))
                 cur = await conn.execute("""
                     SELECT i.inference_id, i.status, i.lease_until > clock_timestamp(),
                            i.response, i.current_attempt_id, i.max_attempts,
@@ -216,7 +222,6 @@ class InferenceLedger:
                             FROM llm_attempts a
                             WHERE a.tenant_id=i.tenant_id AND a.inference_id=i.inference_id)
                     FROM llm_inferences i WHERE i.tenant_id=%s AND i.fingerprint=%s
-                    FOR UPDATE
                 """, (job.tenant_id, fp))
                 inference_id, status, lease_alive, response, current, max_attempts, used = \
                     await cur.fetchone()

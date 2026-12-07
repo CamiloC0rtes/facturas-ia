@@ -274,3 +274,49 @@ def test_global_time_budget_stops_retries(dsn):
             JobRepository(pool, time_budget_seconds=0)
 
     run(dsn, scenario)
+
+
+def test_probe_committed_while_waiting_for_the_lock_is_seen(dsn):
+    """Regression: a worker blocked on the circuit row lock must see the probe
+    attempt another worker committed meanwhile (READ COMMITTED snapshot)."""
+    async def scenario(pool):
+        from facturas.provider_guard import CircuitOpen
+        provider, tenant = Provider(), uuid4()
+        guard = ProviderGuard(require_limits=False)
+        job_id = await admit_doc(pool, tenant, 1)
+        job = await JobRepository(pool).claim(tenant, job_id, checkpointed=True)
+        await sql(pool, """INSERT INTO llm_circuits(provider, model, state, consecutive_failures,
+                  open_until) VALUES (%s, %s, 'OPEN', 5, clock_timestamp() - interval '1 s')""",
+                  provider.nombre, provider.modelo)
+        probe, inference = uuid4(), uuid4()
+
+        async def second_worker():
+            async with pool.connection() as conn:
+                async with conn.transaction():
+                    await guard.admit(conn, tenant_id=tenant, provider=provider.nombre,
+                                      model=provider.modelo, attempt_id=uuid4(), tokens=1)
+
+        async with pool.connection() as first:
+            async with first.transaction():
+                # The first worker holds the row lock before changing anything, so
+                # the second one gets past its upsert and blocks inside the
+                # circuit SELECT ... FOR UPDATE (the racy statement).
+                await first.execute("""SELECT 1 FROM llm_circuits WHERE provider=%s
+                    AND model=%s FOR UPDATE""", (provider.nombre, provider.modelo))
+                waiting = asyncio.create_task(second_worker())
+                await asyncio.sleep(0.3)
+                assert not waiting.done()  # blocked on the circuit row
+                await guard.admit(first, tenant_id=tenant, provider=provider.nombre,
+                                  model=provider.modelo, attempt_id=probe, tokens=1)
+                await first.execute("""INSERT INTO llm_inferences(tenant_id, inference_id,
+                    fingerprint, provider, model, schema_version)
+                    VALUES (%s, %s, %s, %s, %s, 's')""",
+                    (tenant, inference, uuid4().hex * 2, provider.nombre, provider.modelo))
+                await first.execute("""INSERT INTO llm_attempts(tenant_id, attempt_id,
+                    inference_id, job_id, job_version, status)
+                    VALUES (%s, %s, %s, %s, %s, 'SENDING')""",
+                    (tenant, probe, inference, job_id, job.version))
+        with pytest.raises(CircuitOpen):
+            await waiting
+
+    run(dsn, scenario)

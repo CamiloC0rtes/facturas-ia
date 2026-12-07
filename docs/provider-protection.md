@@ -78,7 +78,15 @@ alongside the global limit; TPM corrected to real usage and enforced; 429 with
 breaker and three 429s do not spend the paid-attempt budget; breaker opens
 after 5 unknowns, refuses without calling, allows a single half-open probe,
 closes on success and reopens with doubled cooldown on failure; time budget
-stops retries.
+stops retries; a deterministic regression for the lock/snapshot race below.
+
+## Concurrency note
+
+Under READ COMMITTED, a `SELECT ... FOR UPDATE` that waits for a lock re-reads
+the locked row but evaluates its subqueries with the snapshot taken before
+waiting. Decisions that depend on other tables (the half-open probe attempt,
+the ledger's attempt count, the job's ledger state) therefore lock in one
+statement and read in the next.
 
 ## Not yet (PR-07b and later)
 

@@ -208,19 +208,23 @@ class JobRepository:
         """
         async with self.pool.connection() as conn:
             async with conn.transaction():
+                # Lock and fence first; evaluate ledger state in a new statement
+                # so it sees anything committed while this one waited.
+                cur = await conn.execute("""
+                    SELECT 1 FROM processing_jobs
+                    WHERE tenant_id=%s AND job_id=%s AND status='PROCESSING'
+                      AND lease_owner=%s AND version=%s AND lease_until > clock_timestamp()
+                    FOR UPDATE
+                """, (job.tenant_id, job.job_id, job.owner, job.version))
+                if await cur.fetchone() is None:
+                    raise LostLease()
                 cur = await conn.execute(f"""
                     SELECT j.attempts, j.max_attempts, j.checkpoint_epoch = j.version,
                            {_LLM_REVIEW},
                            j.created_at < clock_timestamp() - %s * interval '1 second'
-                    FROM processing_jobs j
-                    WHERE j.tenant_id=%s AND j.job_id=%s AND j.status='PROCESSING'
-                      AND j.lease_owner=%s AND j.version=%s AND j.lease_until > clock_timestamp()
-                    FOR UPDATE
-                """, (self.time_budget_seconds, job.tenant_id, job.job_id, job.owner,
-                      job.version))
+                    FROM processing_jobs j WHERE j.tenant_id=%s AND j.job_id=%s
+                """, (self.time_budget_seconds, job.tenant_id, job.job_id))
                 row = await cur.fetchone()
-                if row is None:
-                    raise LostLease()
                 attempts, max_attempts, protocol_ok, llm_review, too_old = row
                 budget_attempts = attempts - 1 if refund_attempt else attempts
                 status, code = _disposition(bool(protocol_ok), llm_review, budget_attempts,

@@ -118,6 +118,13 @@ class ProviderGuard:
         await conn.execute("""
             INSERT INTO llm_circuits(provider, model) VALUES (%s,%s) ON CONFLICT DO NOTHING
         """, (provider, model))
+        # Lock first, evaluate in a separate statement: under READ COMMITTED a
+        # statement that waited for the lock still evaluates its subqueries with
+        # the snapshot taken before waiting, and would miss the probe attempt
+        # another worker just committed.
+        await conn.execute("""
+            SELECT 1 FROM llm_circuits WHERE provider=%s AND model=%s FOR UPDATE
+        """, (provider, model))
         cur = await conn.execute("""
             SELECT state, open_until > clock_timestamp(),
                    extract(epoch FROM open_until - clock_timestamp()),
@@ -126,7 +133,7 @@ class ProviderGuard:
                    probe_attempt_id IS NOT NULL AND EXISTS (
                        SELECT 1 FROM llm_attempts a
                        WHERE a.attempt_id=c.probe_attempt_id AND a.status='SENDING')
-            FROM llm_circuits c WHERE provider=%s AND model=%s FOR UPDATE
+            FROM llm_circuits c WHERE provider=%s AND model=%s
         """, (provider, model))
         state, still_open, open_left, throttled, throttle_left, probe_busy = await cur.fetchone()
         if throttled:
