@@ -117,7 +117,7 @@ def test_lost_final_commit_leaves_nothing_and_retry_creates_one_draft(dsn):
         assert (await outcome(pool, tenant, job_id))["status"] == "PROCESSING"
 
         await expire_lease(pool, tenant, job_id)
-        assert await JobRepository(pool).recover_expired() == 1
+        assert await JobRepository(pool).recover_expired() >= 1  # global sweep: other expired jobs may exist
         assert (await outcome(pool, tenant, job_id))["status"] == "RETRY_PENDING"
         await make_ready(pool, tenant, job_id)
         assert await handle(worker_for(pool, ocr=ocr), tenant, job_id) == ["ack"]
@@ -204,7 +204,7 @@ def test_stale_worker_cannot_finalize(dsn):
         stale = await jobs.claim(tenant, job_id, checkpointed=True)
         result = await processor(stale)
         await expire_lease(pool, tenant, job_id)
-        assert await jobs.recover_expired() == 1
+        assert await jobs.recover_expired() >= 1  # global sweep: other expired jobs may exist
         with pytest.raises(LostLease):
             await Finalizer(pool, StructuralXmlVerification()).finalize(stale, result)
         assert await count(pool, tenant, "charge_drafts") == 0

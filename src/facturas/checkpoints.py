@@ -4,7 +4,10 @@ Expensive stages persist their output so a new attempt resumes instead of
 repeating them:
 
 - TEXT_READY: native text/OCR of a PDF (local, deterministic).
-- LLM_INTENT: written, fenced, BEFORE any external inference is sent.
+- LLM_INTENT: written, fenced, BEFORE any external inference is sent, for
+  adapters without the ledger protocol. Since PR-06 adapters that expose
+  build_request/send/parse go through the inference ledger instead (ledger.py),
+  whose SENDING attempt plays the same role and also records the response.
 - EXTRACTED: structured extraction (rules, LLM or vision).
 
 Every write checks lease owner, job version and lease validity inside one short
@@ -17,7 +20,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
+from typing import Any, Awaitable, Callable
 
 from .jobs import Job, LostLease
 from .models import FacturaExtraida
@@ -30,6 +34,14 @@ STAGES = frozenset({"TEXT_READY", "LLM_INTENT", "EXTRACTED"})
 
 class InferenceOutcomeUnknown(Exception):
     """A previous attempt announced an external call whose result was never stored."""
+
+
+@dataclass(frozen=True)
+class ExternalCall:
+    """Ledger-ready provider call: build the exact request, send it, parse output."""
+    build: Callable[[], Awaitable[dict]]
+    send: Callable[[dict], Awaitable[Any]]
+    parse: Callable[[Any], tuple]
 
 
 def sha256_hex(*parts: bytes) -> str:
@@ -126,8 +138,9 @@ class JobCheckpoints:
 class DurableStages:
     """Stage hooks used by AsyncPipeline. Domain rules stay in the pipeline."""
 
-    def __init__(self, checkpoints: JobCheckpoints):
+    def __init__(self, checkpoints: JobCheckpoints, ledger=None):
         self.checkpoints = checkpoints
+        self.ledger = ledger
 
     async def texto(self, pdf: bytes, compute) -> TextoDocumento:
         input_hash = sha256_hex(pdf)
@@ -141,11 +154,23 @@ class DurableStages:
         return TextoDocumento(**stored)
 
     async def factura(self, *, extractor, mode: str, input_hash: str, external: bool,
-                      compute) -> FacturaExtraida:
+                      compute, call: ExternalCall | None = None) -> FacturaExtraida:
         version = extractor_version(extractor, mode)
         key = cache_key("EXTRACTED", input_hash, version)
         stored = await self.checkpoints.get("EXTRACTED", key)
         if stored is not None:
+            return FacturaExtraida.model_validate(stored)
+        if external and self.ledger is not None and call is not None:
+            from .extractores import a_modelo
+            raw = await self.ledger.execute(
+                self.checkpoints.job, provider=getattr(extractor, "nombre", None),
+                model=getattr(extractor, "modelo", None),
+                prompt_version=getattr(extractor, "prompt_version", None),
+                schema_version=EXTRACTION_SCHEMA, request=await call.build(),
+                send=call.send, parse=call.parse)
+            factura = a_modelo(raw)
+            stored = await self.checkpoints.put("EXTRACTED", key, input_hash, version,
+                                                factura.model_dump(mode="json"))
             return FacturaExtraida.model_validate(stored)
         if external:
             # Durable intent before the request leaves the process. Only

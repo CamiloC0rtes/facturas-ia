@@ -149,12 +149,28 @@ class AsyncPipeline:
                     return await extractor.extraer(doc.texto)
         if self.stages is None:
             return await compute()
-        from .checkpoints import TEXT_ALGORITHM, sha256_hex
+        from .checkpoints import TEXT_ALGORITHM, ExternalCall, sha256_hex
+        call = None
+        if external and all(hasattr(extractor, a) for a in ("build_request", "send", "parse")):
+            vision = mode == "vision"
+
+            async def build():
+                if vision:
+                    content = extractor.contenido_imagenes(await self.ocr.imagenes_pdf(pdf))
+                else:
+                    content = extractor.contenido_texto(doc.texto)
+                return extractor.build_request(content, vision=vision)
+
+            async def send(request):
+                async with self._llm:
+                    return await extractor.send(request)
+
+            call = ExternalCall(build, send, extractor.parse)
         # Vision depends on the PDF bytes; text extraction on the text it reads.
         input_hash = (sha256_hex(pdf, TEXT_ALGORITHM.encode()) if mode == "vision"
                       else sha256_hex(doc.texto.encode("utf-8")))
         return await self.stages.factura(extractor=extractor, mode=mode, input_hash=input_hash,
-                                         external=external, compute=compute)
+                                         external=external, compute=compute, call=call)
 
 
 from defusedxml.common import DefusedXmlException

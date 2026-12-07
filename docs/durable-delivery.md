@@ -23,8 +23,10 @@ Use separate terminals with the corresponding environment variables:
 
 Keep the tenant UUID and token stable across restarts. URL-encode credentials.
 The worker uses rules by default, not paid inference. Paid providers require
-explicit FACTURAS_WORKER_LLM configuration. Do not enable paid processing until
-the durable inference ledger and cost controls have been validated.
+explicit FACTURAS_WORKER_LLM configuration. Since PR-06 every paid call goes
+through the durable inference ledger (docs/inference-ledger.md); distributed
+quotas and rate limits are still missing (PR-07), so do not enable paid
+processing without an approved budget.
 
 ## Semantics
 

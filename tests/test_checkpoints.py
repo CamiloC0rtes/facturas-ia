@@ -203,7 +203,7 @@ def test_crash_after_persisted_extraction_does_not_repeat_inference(dsn):
         job = await jobs.claim(tenant, job_id, checkpointed=True)
         await processor(job)  # worker dies after extraction, before the final commit
         await expire_lease(pool, tenant, job_id)
-        assert await jobs.recover_expired() == 1
+        assert await jobs.recover_expired() >= 1  # global sweep: other expired jobs may exist
         status, error, *_ = await job_row(pool, tenant, job_id)
         assert (status, error) == ("RETRY_PENDING", "WORKER_LEASE_EXPIRED")
         with pytest.raises(LostLease):
@@ -241,7 +241,7 @@ def test_intent_without_response_goes_to_review_not_retry(dsn):
         await asyncio.gather(task, return_exceptions=True)
         assert "LLM_INTENT" in await stages(pool, tenant, job_id)
         await expire_lease(pool, tenant, job_id)
-        assert await jobs.recover_expired() == 1
+        assert await jobs.recover_expired() >= 1  # global sweep: other expired jobs may exist
         status, error, *_ = await job_row(pool, tenant, job_id)
         assert (status, error) == ("REVIEW_REQUIRED", "LLM_OUTCOME_UNKNOWN")
         assert await pending_events(pool, tenant, job_id) == 1  # only admission; no retry
@@ -303,7 +303,7 @@ def test_stale_worker_cannot_write_and_versions_invalidate(dsn):
         job_id = await admit(pool, tenant)
         old = await jobs.claim(tenant, job_id, checkpointed=True)
         await expire_lease(pool, tenant, job_id)
-        assert await jobs.recover_expired() == 1
+        assert await jobs.recover_expired() >= 1  # global sweep: other expired jobs may exist
         await make_ready(pool, tenant, job_id)
         current = await jobs.claim(tenant, job_id, checkpointed=True)
         assert current.version > old.version
@@ -360,7 +360,7 @@ def test_attempt_budget_and_legacy_claims(dsn):
         legacy = await admit(pool, tenant)
         await jobs.claim(tenant, legacy)
         await expire_lease(pool, tenant, legacy)
-        assert await jobs.recover_expired() == 1
+        assert await jobs.recover_expired() >= 1  # global sweep: other expired jobs may exist
         status, error, *_ = await job_row(pool, tenant, legacy)
         assert (status, error) == ("REVIEW_REQUIRED", "WORKER_LEASE_EXPIRED")
 

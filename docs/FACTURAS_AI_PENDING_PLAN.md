@@ -4,7 +4,7 @@
 **Repositorio:** [CamiloC0rtes/facturas-ia](https://github.com/CamiloC0rtes/facturas-ia)  
 **Base verificada:** `main` en `27a3c0eac82a140387da921ae90d29837d6d1048`  
 **Avance por entregas:** 4/11 integradas (36,36 %). No equivale a porcentaje de esfuerzo ni a preparación productiva.  
-**Próximo paso:** revisar y fusionar PR-05a (#5) y PR-05b (#6, apilado sobre #5); luego PR-06, ledger de inferencias.
+**Próximo paso:** fusionar en orden #5 → #6 → #7 (apilados; la fusión requiere al dueño del repo); luego PR-07, resiliencia y cuotas.
 
 Este documento es el handoff operativo actualizado. Complementa el plan original `docs/FACTURAS_AI_IMPLEMENTATION_PLAN.md`. La numeración del plan original difiere de la ejecución real porque admisión/outbox se incorporaron en PR-03 y RabbitMQ/API de resultados en PR-04. Para las entregas futuras prevalece la numeración de este documento. No repetir PR-01 a PR-04.
 
@@ -18,7 +18,7 @@ Este documento es el handoff operativo actualizado. Complementa el plan original
 | [#4](https://github.com/CamiloC0rtes/facturas-ia/pull/4) | RabbitMQ, relay, worker, fencing y consulta de resultados | Integrado |
 | PR-05a | Checkpoints, intención LLM, reintento seguro y presupuesto | En revisión (draft) |
 | PR-05b | Finalización transaccional e identidad verificada | En revisión (draft, sobre PR-05a) |
-| PR-06 | Ledger de inferencias y control de ambigüedad | Pendiente |
+| PR-06 | Ledger de inferencias y control de ambigüedad | En revisión (draft, sobre PR-05b) |
 | PR-07 | Resiliencia, límites, cuotas y retries | Pendiente |
 | PR-08 | Seguridad, privacidad y calidad fiscal | Pendiente |
 | PR-09 | Observabilidad y operación | Pendiente |
@@ -107,16 +107,18 @@ PR-05 se divide en dos entregas: **PR-05a** (checkpoints, intención, reconcilia
 
 **Rama:** `feature/pr-06-inference-ledger`. Depende de PR-05.
 
-- [ ] Migrar `llm_inferences` y `llm_attempts`: tenant, documento estable, fingerprint lógico, proveedor/modelo, prompt y esquema versionados, config_hash, estado, lease y fencing, attempt_id, timestamps, provider_request_id, uso, costo conocido/estimado/desconocido y respuesta durable.
-- [ ] Canonicalizar payload exacto, versión de prompts/esquema, parámetros, configuración, imágenes y hashes de inputs. Unique por identidad lógica de inferencia dentro de tenant.
-- [ ] Registrar intención/attempt antes de invocar proveedor. No mantener transacción abierta durante I/O. Reusar respuesta COMPLETED; bloquear ejecución concurrente con claim/fencing.
-- [ ] Persistir respuesta original estructurada lo antes posible, antes de validaciones. Integrarla con checkpoint sin ventana de duplicación evitable.
-- [ ] Clasificar NOT_SENT solo con evidencia fiable; timeout, desconexión o caída con envío incierto => UNKNOWN. Lease expirado no autoriza una nueva llamada.
-- [ ] Reconciliar UNKNOWN mediante API de estado o clave idempotente del proveedor únicamente cuando su contrato lo soporte y se haya comprobado la ventana. Si no, revisión manual o retry expresamente autorizado, con presupuesto y auditoría.
-- [ ] Mantener max_retries=0 en SDK si no hay garantía de idempotencia; medir tokens y costos por intento, sin confundir costo desconocido con cero.
-- [ ] Adaptar repositorios, worker, extracción texto/visión y pruebas con proveedores falsos deterministas; no llamar a OpenAI/Anthropic de pago sin aprobación.
+- [x] Migrar `llm_inferences` y `llm_attempts`: tenant, documento estable, fingerprint lógico, proveedor/modelo, prompt y esquema versionados, config_hash, estado, lease y fencing, attempt_id, timestamps, provider_request_id, uso, costo conocido/estimado/desconocido y respuesta durable.
+- [x] Canonicalizar payload exacto, versión de prompts/esquema, parámetros, configuración, imágenes y hashes de inputs. Unique por identidad lógica de inferencia dentro de tenant.
+- [x] Registrar intención/attempt antes de invocar proveedor. No mantener transacción abierta durante I/O. Reusar respuesta COMPLETED; bloquear ejecución concurrente con claim/fencing.
+- [x] Persistir respuesta original estructurada lo antes posible, antes de validaciones. Integrarla con checkpoint sin ventana de duplicación evitable.
+- [x] Clasificar NOT_SENT solo con evidencia fiable; timeout, desconexión o caída con envío incierto => UNKNOWN. Lease expirado no autoriza una nueva llamada.
+- [x] Reconciliar UNKNOWN mediante API de estado o clave idempotente del proveedor únicamente cuando su contrato lo soporte y se haya comprobado la ventana. Si no, revisión manual o retry expresamente autorizado, con presupuesto y auditoría.
+- [x] Mantener max_retries=0 en SDK si no hay garantía de idempotencia; medir tokens y costos por intento, sin confundir costo desconocido con cero.
+- [x] Adaptar repositorios, worker, extracción texto/visión y pruebas con proveedores falsos deterministas; no llamar a OpenAI/Anthropic de pago sin aprobación.
 
-**Gate:** caída antes del envío, después del envío, después de recibir respuesta y después de persistir; exclusión de intentos concurrentes, reuso tras reinicio, UNKNOWN sin doble gasto automático, trazabilidad de costos. No prometer exactly-once externo.
+Implementado en `feature/pr-06-inference-ledger` (ver `docs/inference-ledger.md`). OpenAI y Anthropic no ofrecen clave idempotente ni consulta de estado para estas llamadas: UNKNOWN se resuelve solo con autorización humana auditada (`python -m facturas.ledger authorize-retry`). Costo estimado con tabla de precios del operador; desconocido se guarda NULL, nunca 0.
+
+**Gate (cubierto en `tests/test_ledger.py`):** caída antes del envío, después del envío, después de recibir respuesta y después de persistir; exclusión de intentos concurrentes, reuso tras reinicio, UNKNOWN sin doble gasto automático, trazabilidad de costos. No prometer exactly-once externo.
 
 ## 4. PR-07 — Resiliencia, cuotas y backpressure (P0)
 
@@ -212,7 +214,7 @@ PR-05 se divide en dos entregas: **PR-05a** (checkpoints, intención, reconcilia
 
 | Riesgo o decisión | Tratamiento |
 |---|---|
-| Worker perdido tras LLM | Revisión conservadora hasta PR-06; UNKNOWN sin retry ciego |
+| Worker perdido tras LLM | Ledger PR-06: UNKNOWN a revisión, retry solo con autorización auditada y presupuesto |
 | Identidad fiscal/moneda no verificadas | Interfaz y finalización en PR-05b; verificación estructural sin firma solo para fixtures. Firma/DIAN en PR-08; no activar borrador automático con datos reales sin aprobación |
 | Dedup v1 en memoria y v1 sin auth productiva | Mantener compatibilidad local; restringir antes de exposición |
 | BYTEA y WAL/backups | Medir tamaño, definir retención y evaluar object storage |
@@ -255,6 +257,8 @@ Actualiza este MD al cerrar cada PR y agrega evidencia de CI/merge.
 - [ ] CI final del SHA exacto validado y merge confirmado.
 - [ ] Evidencia técnica, riesgos y limitaciones documentados.
 - [ ] Actualización de este handoff y siguiente acción concreta.
+
+**Actualización PR-06:** ledger durable en `feature/pr-06-inference-ledger` (migración 004). Suite local con PostgreSQL y RabbitMQ reales: 141 passed, 0 skipped.
 
 **Actualización PR-05b:** finalización transaccional en `feature/pr-05b-fiscal-finalization` (ver `docs/fiscal-finalization.md`). Política de verificación explícita: por defecto `none` (todo a revisión); `xml-structural-unsigned` solo para fixtures porque no valida firma ni consulta la DIAN. Sin migración nueva. Suite local con PostgreSQL y RabbitMQ reales: 129 passed, 0 skipped.
 

@@ -130,13 +130,17 @@ class Worker:
 
 
 class PipelineProcessor:
-    def __init__(self, ocr, extractor=None, checkpoints=None):
+    def __init__(self, ocr, extractor=None, checkpoints=None, ledger=None):
         self.ocr = ocr
         self.extractor = extractor
         # CheckpointRepository: resume from persisted stages and record intent
         # before external inference. None keeps the PR-04 behaviour.
         self.checkpoints = checkpoints
         self.durable_checkpoints = checkpoints is not None
+        # InferenceLedger (PR-06): reuse, attempts, usage and cost per inference.
+        if ledger is not None and checkpoints is None:
+            raise ValueError("the inference ledger requires durable checkpoints")
+        self.ledger = ledger
 
     async def __call__(self, job):
         from .extractores import ExtractorReglas
@@ -146,7 +150,7 @@ class PipelineProcessor:
         stages = None
         if self.checkpoints is not None:
             from .checkpoints import DurableStages
-            stages = DurableStages(self.checkpoints.for_job(job))
+            stages = DurableStages(self.checkpoints.for_job(job), self.ledger)
         # One fresh pipeline per job: no process-local cross-tenant dedup state.
         pipe = AsyncPipeline(Pipeline(extractor=self.extractor or ExtractorReglas(),
                                       segundo=ExtractorReglas() if self.extractor else None),
@@ -202,6 +206,7 @@ async def main():
     from .broker import topology
     from .checkpoints import CheckpointRepository
     from .finalization import Finalizer
+    from .ledger import InferenceLedger, PriceTable
     from .fiscal import verifier_from_env
     from .ocr_pool import OCRPool
     from .runtime import shutdown_event
@@ -230,7 +235,8 @@ async def main():
                 _, queue = await topology(channel)
                 recovery = asyncio.create_task(reconcile(repository, stop))
                 try:
-                    processor = PipelineProcessor(ocr, llm, CheckpointRepository(pool))
+                    processor = PipelineProcessor(ocr, llm, CheckpointRepository(pool),
+                                                  InferenceLedger(pool, PriceTable.from_env()))
                     finalizer = Finalizer(pool, verifier)
                     await consume(queue, Worker(repository, processor, finalizer=finalizer), stop)
                 finally:
